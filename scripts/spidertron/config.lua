@@ -67,20 +67,20 @@ C.CARGO_LADDER_LENGTH = 270
 C.CARGO_LADDER_REACH = 148
 C.CABIN = {
     { kind = 'post', side = -1, model = 'meshes/i/in_dwe_pipe00_exp.nif' },
-    { kind = 'mesh', deck = true, stable = true, name = 'Spidertron Cabin', model = 'meshes/tr/i/tr_in_dwrv_rnd_plat_01.nif', fitWidth = 420 },
-    { kind = 'mesh', name = 'Spidertron Stack', model = 'meshes/tr/x/tr_ex_dwrv_exhaust_01.nif', pos = { -221, -227, 0 }, scale = 0.6 },
+    { kind = 'mesh', deck = true, stable = true, name = '', model = 'meshes/tr/i/tr_in_dwrv_rnd_plat_01.nif', fitWidth = 420 },
+    { kind = 'mesh', name = '', model = 'meshes/tr/x/tr_ex_dwrv_exhaust_01.nif', pos = { -221, -227, 0 }, scale = 0.6 },
     { kind = 'seat', stable = true, name = 'Spidertron Seat', model = 'meshes/f/furn_dwrv_chair00.nif', pos = { 0, -54, 0 }, yaw = 180, scale = 1 },
     { kind = 'storage', stable = true, name = 'Spidertron Storage', model = 'meshes/o/contain_dwrv_chest00.nif', pos = { 146, -74, 0 }, yaw = -90, scale = 0.45, capacity = 400 },
     { kind = 'post', side = 1, model = 'meshes/i/in_dwe_pipe00_exp.nif' },
-    { kind = 'mesh', stable = true, name = 'Spidertron Cabin Railing', model = 'meshes/spidertron/cabin_railing.nif', pos = { 0, 0, 0 } },
-    { kind = 'steps', stable = true, name = 'Spidertron Cabin Steps', model = 'meshes/spidertron/cabin_steps.nif', pos = { 0, 186, 0 } },
-    { kind = 'mesh', roof = true, stable = true, name = 'Spidertron Canopy', model = 'meshes/spidertron/cabin_roof.nif', pos = { 0, -8, 0 } },
+    { kind = 'mesh', stable = true, name = '', model = 'meshes/spidertron/cabin_railing.nif', pos = { 0, 0, 0 } },
+    { kind = 'steps', stable = true, name = '', model = 'meshes/spidertron/cabin_steps.nif', pos = { 0, 186, 0 } },
+    { kind = 'mesh', roof = true, stable = true, name = '', model = 'meshes/spidertron/cabin_roof.nif', pos = { 0, -8, 0 } },
     { kind = 'storage', stable = true, name = 'Spidertron Port Locker', model = 'meshes/o/contain_dwrv_chest00.nif', pos = { -146, -74, 0 }, yaw = 90, scale = 0.45, capacity = 250 },
     { kind = 'storage', stable = true, name = 'Spidertron Aft Locker', model = 'meshes/o/contain_dwrv_chest00.nif', pos = { 0, -150, 0 }, scale = 0.45, capacity = 250 },
-    { kind = 'console', stable = true, name = 'Spidertron Drive Console', model = 'meshes/spidertron/cabin_controls.nif', pos = { 100, 33, 0 }, yaw = 20, scale = 0.72 },
-    { kind = 'upgrade', stable = true, name = 'Spidertron Upgrade Panel', model = 'meshes/spidertron/cabin_upgrade_panel.nif', pos = { -107, 50, 0 }, yaw = -25, scale = 0.75 },
+    { kind = 'console', stable = true, name = '', model = 'meshes/spidertron/cabin_controls.nif', pos = { 100, 33, 0 }, yaw = 20, scale = 0.72 },
+    { kind = 'upgrade', stable = true, name = '', model = 'meshes/spidertron/cabin_upgrade_panel.nif', pos = { -107, 50, 0 }, yaw = -25, scale = 0.75 },
     { kind = 'cargo', stable = true, name = 'Spidertron Cargo Pod', model = 'meshes/spidertron/cargo_pod.nif', capacity = 1500 },
-    { kind = 'ladder', stable = true, name = 'Spidertron Cargo Ladder', model = 'meshes/spidertron/cargo_ladder.nif', pos = { 0, 192, 0 } },
+    { kind = 'ladder', stable = true, name = '', model = 'meshes/spidertron/cargo_ladder.nif', pos = { 0, 192, 0 } },
 }
 for i, item in ipairs(C.CABIN) do
     if item.deck then C.CABIN_DECK_SLOT = i end
@@ -182,8 +182,10 @@ C.TURN_ACCEL = 180 -- degrees/s^2, so turning eases in and out
 -- Cockpit HUD size multiplier (1 = scaled to screen height; raise for a bigger panel)
 C.HUD_SCALE = 1
 
--- While riding, disable the player's unrelated controls (attacking, spellcasting, jumping on
--- foot) so clicks/keys don't swing a weapon or cast behind the cockpit controls.
+-- While riding, disable ALL of the player's own controls -- movement, activation, attacking,
+-- spellcasting, and opening the inventory/journal/quick-keys/right-click menu -- so only the
+-- Spidertron controls respond. The Esc main menu and console stay available. Turret fire still
+-- works (it reads the Use button directly).
 C.LOCK_PLAYER_ACTIONS = true
 -- While riding, hide the default game HUD (health/magicka bars, crosshair, compass, effect
 -- icons) for a clean cockpit view. The Spidertron panel stays up; note engine pop-up messages
@@ -264,6 +266,15 @@ C.GOTO_ARRIVE = 400 -- its body stops this close to the marked spot
 C.GOTO_MAX_RANGE = 20000 -- how far out you can mark a destination
 C.GOTO_MAX_TRIES = 8 -- gives up (parks) after this many stuck recoveries
 
+-- Spidertron Remote: an equippable control ring (added to your inventory automatically). While
+-- it is worn you can command the walker on foot from any distance -- send it to the spot you
+-- look at, toggle follow, and fire at what you look at. Without it, those on-foot orders are
+-- unavailable.
+C.REMOTE_ITEM_NAME = 'Spidertron Remote'
+C.REMOTE_FOLLOW_KEY = 'L' -- toggle follow / park
+C.REMOTE_GOTO_KEY = 'H' -- order it to the spot you're looking at
+C.REMOTE_FIRE_KEY = 'I' -- fire a volley at what you're looking at (B is Ashlander Architect build)
+
 -- Carrying a rider who's standing (not driving) on the deck while it moves on its own.
 C.CARRY_GRACE = 0.4 -- holds the lock this long through pauses between steps before letting go
 
@@ -272,7 +283,7 @@ C.CARRY_GRACE = 0.4 -- holds the lock this long through pauses between steps bef
 -- at hostiles (anything that attacked you recently, or has its weapon drawn with high Fight).
 C.WEAPON = {
     AUTO_FIRE = true, -- turret on at start
-    FIRE_KEY = 'B', -- fire at what you're looking at (riding, or on foot near the spider)
+    FIRE_KEY = 'I', -- fire at what you're looking at (B is Ashlander Architect build)
     REMOTE_RANGE = 2500, -- how close to the spider you must be to use it on foot
     EFFECT = 'firedamage', -- magic effect whose bolt model, colours and sounds are used
     MUZZLE_HEIGHT = 500, -- launch point above the chassis

@@ -8,11 +8,13 @@
 --   C toggles camera-relative steering: the camera's forward is the walker's front, so it
 --     crab-walks in whatever direction the camera faces (no body rotation); off = tank controls.
 --   Jump (Space) = jump, hold E for sustained thruster lift.
--- L = follow you / park (when not riding), U = rebuild in front of you.
--- H = order it to travel to the spot you're looking at; it paths there and parks on arrival.
+-- U = rebuild in front of you.
+-- On foot you command it with the equippable Spidertron Remote (a ring added to your inventory):
+--   while it is worn, L = follow you / park, H = order it to the spot you're looking at (it
+--   paths there and parks on arrival), I = fire a volley at what you're looking at, any range.
+--   Without the Remote worn, those on-foot orders do nothing.
 -- P = anchor: stands fully upright, then bores its legs into the ground (P again to stand up).
--- Weapons: Use (left mouse) while riding, or B (riding or on foot within C.WEAPON.REMOTE_RANGE),
---   fires a volley of guided bolts at the actor or spot you're looking at;
+-- Weapons: Use (left mouse) while riding, or I (riding fires at the actor/spot you look at);
 --   G toggles the auto-turret (fires at whatever attacks you, or armed hostiles nearby).
 -- Following: it walks after you along the navmesh, keeping C.FOLLOW_DISTANCE away, backs
 --   off if you walk under it, works its way round or jumps over things it gets stuck on,
@@ -1916,15 +1918,12 @@ end
 -- Mount / dismount sequences
 ---------------------------------------------------------------------------
 
--- Player controls that make no sense while driving the walker; suspended on mount, restored
--- on dismount. Firing the turret still works: it polls the Use action directly, which the
--- Fighting switch doesn't gate.
-local LOCKED_SWITCHES = {
-    'Fighting', -- no weapon swings behind the cockpit
-    'Magic', -- no accidental spellcasting
-    'Jumping', -- jumping is the walker's, handled by us
-    'VanityMode', -- no idle camera spin
-}
+-- All player controls are suspended while driving the walker and restored on dismount.
+-- CONTROL_SWITCH.Controls is the broad lock (the classic "disable player controls"): it blocks
+-- movement, activation, attacking, and opening the inventory/journal/quick-keys and right-click
+-- menu, while leaving the Esc main menu and the console working. The rest are belt-and-braces:
+-- Fighting/Magic also gate combat, and VanityMode isn't covered by Controls.
+local LOCKED_SWITCHES = { 'Controls', 'Fighting', 'Magic', 'Jumping', 'VanityMode' }
 
 local function lockPlayer(on)
     I.Controls.overrideMovementControls(on)
@@ -1934,6 +1933,10 @@ local function lockPlayer(on)
         self.controls.jump = false
     end
     if C.LOCK_PLAYER_ACTIONS then
+        -- Also suppress the action-dispatch paths that are "handled in Lua" (inventory/journal/
+        -- quick-keys via right-click or keys, and attack/spell/weapon toggles).
+        if I.Controls.overrideUiControls then I.Controls.overrideUiControls(on) end
+        if I.Controls.overrideCombatControls then I.Controls.overrideCombatControls(on) end
         for _, name in ipairs(LOCKED_SWITCHES) do
             types.Player.setControlSwitch(self, types.Player.CONTROL_SWITCH[name], not on)
         end
@@ -2224,9 +2227,10 @@ local function orderGoto()
 end
 
 -- Fire key: volley at the actor (or the spot) you're looking at, riding or on foot nearby.
-local function fireAtFacing()
+-- `remote` (the equipped Spidertron Remote) lifts the on-foot distance limit.
+local function fireAtFacing(remote)
     if S.mode == 'mounting' or S.mode == 'dismounting' then return end
-    if S.mode ~= 'ride' and flat(self.position - rig.pos):length() > C.WEAPON.REMOTE_RANGE then
+    if S.mode ~= 'ride' and not remote and flat(self.position - rig.pos):length() > C.WEAPON.REMOTE_RANGE then
         ui.showMessage('Spidertron: too far away to give it orders')
         return
     end
@@ -2409,7 +2413,7 @@ local CONTROL_HINTS = {
     { 'V', 'Profile' }, { 'G', 'Turret' },
     { 'C', 'Steer mode' }, { 'WASD', 'Drive' },
     { 'Space', 'Jump' }, { 'E', 'Thrust' },
-    { 'B', 'Fire' }, { 'X', 'Dismount' },
+    { 'I', 'Fire' }, { 'X', 'Dismount' },
     { 'O', 'Controls' },
 }
 
@@ -2449,13 +2453,35 @@ local function updateControlsHud()
     }
 end
 
+-- True while the Spidertron Remote is worn: unlocks on-foot move/follow/attack orders.
+local function remoteEquipped()
+    local ok, eq = pcall(types.Actor.getEquipment, self)
+    if not ok or not eq then return false end
+    for _, item in pairs(eq) do
+        if item and item:isValid() and item.type == types.Clothing then
+            local okr, rec = pcall(types.Clothing.record, item)
+            if okr and rec and rec.name == C.REMOTE_ITEM_NAME then return true end
+        end
+    end
+    return false
+end
+
+-- On-foot commands issued through the Remote.
+local function remoteCommand(key)
+    if not rig then
+        ui.showMessage('Spidertron: not deployed (press K / U to summon it)')
+        return
+    end
+    if key.code == input.KEY[C.REMOTE_FOLLOW_KEY] then setFollow(S.mode ~= 'follow')
+    elseif key.code == input.KEY[C.REMOTE_GOTO_KEY] then orderGoto()
+    elseif key.code == input.KEY[C.REMOTE_FIRE_KEY] and not S.cargoOrder then fireAtFacing(true)
+    end
+end
+
 local function onKeyPress(key)
     if I.UI.getMode() or core.isWorldPaused() then return end
-    if key.code == input.KEY.K then
-        mount()
-    elseif key.code == input.KEY.U and (S.mode == 'parked' or not rig) then
-        requestSpawn()
-    elseif S.mode == 'ride' then
+    if S.mode == 'ride' then
+        -- Riding: we suspend the player's own controls ourselves, so these aren't gated on them.
         if key.code == input.KEY.X then dismount()
         elseif key.code == input.KEY[C.CABIN_LIFT_KEY] then setCabinRaised(true)
         elseif key.code == input.KEY[C.CABIN_LOWER_KEY] then setCabinRaised(false)
@@ -2466,6 +2492,17 @@ local function onKeyPress(key)
         elseif key.code == input.KEY.G then weapons.toggleAuto()
         elseif key.code == input.KEY[C.CAM_STEER_KEY] then toggleCamSteer()
         elseif key.code == input.KEY.O then S.hideControls = not S.hideControls end
+        return
+    end
+    -- On foot: only act when the player's normal controls are enabled, so these keys do nothing
+    -- during dialogue, build mode, paralysis, or any other state that suspends player control.
+    if not types.Player.getControlSwitch(self, types.Player.CONTROL_SWITCH.Controls) then return end
+    if key.code == input.KEY.K then
+        mount()
+    elseif key.code == input.KEY.U and (S.mode == 'parked' or not rig) then
+        requestSpawn()
+    elseif remoteEquipped() then
+        remoteCommand(key)
     end
 end
 
@@ -2504,6 +2541,22 @@ return {
         onUpdate = onUpdate,
         onFrame = function(dt)
             updateControlsHud()
+            -- Ask the global script to grant the Spidertron Remote once, then show its command
+            -- hints whenever it is first worn (while on foot).
+            if not S.remoteRequested then
+                S.remoteRequested = true
+                core.sendGlobalEvent('Spidertron_GrantRemote')
+            end
+            S.remoteCheck = (S.remoteCheck or 0) - dt
+            if S.remoteCheck <= 0 then
+                S.remoteCheck = 0.5
+                local worn = S.mode ~= 'ride' and remoteEquipped()
+                if worn and not S.remoteWorn then
+                    ui.showMessage(('Spidertron Remote:  %s move   %s follow   %s fire'):format(
+                        C.REMOTE_GOTO_KEY, C.REMOTE_FOLLOW_KEY, C.REMOTE_FIRE_KEY))
+                end
+                S.remoteWorn = worn
+            end
             if S.resumeCamera and rig and cameraInputActive() then
                 S.resumeCamera = false
                 startCamera()

@@ -20,6 +20,39 @@ local lastLadderPose
 local parts = nil -- [1]=body, upper/lower per leg, feet, then one per C.CABIN entry
 local pendingPose = nil
 local lastScale = {}
+local remoteId = nil -- record id of the equippable Spidertron Remote
+local remoteGranted = false -- one has been placed in the player's inventory
+
+-- Creates the Spidertron Remote clothing record (once), cloning a ring's model/icon so it uses
+-- assets that are guaranteed to be loaded, and returns its id.
+local function ensureRemoteRecord()
+    local ok = remoteId and pcall(function() return types.Clothing.record(remoteId) end)
+    if ok then return remoteId end
+    local template
+    for _, r in ipairs(types.Clothing.records) do
+        if r.type == types.Clothing.TYPE.Ring then template = r break end
+    end
+    local draft = types.Clothing.createRecordDraft({
+        name = C.REMOTE_ITEM_NAME,
+        model = template and template.model or 'meshes/i/misc_dwrv_gear00.nif',
+        icon = template and template.icon,
+        type = types.Clothing.TYPE.Ring,
+        weight = 0, value = 0,
+    })
+    remoteId = world.createRecord(draft).id
+    return remoteId
+end
+
+-- Places one remote in the player's inventory the first time (persisted so we never re-grant a
+-- dropped/sold one).
+local function grantRemote()
+    local player = world.players[1]
+    if not player then return end
+    ensureRemoteRecord()
+    if remoteGranted then return end
+    remoteGranted = true
+    world.createObject(remoteId, 1):moveInto(types.Actor.inventory(player))
+end
 local walking, thrusting = false, false
 local thrusterFxTime = 0
 local flames = {}
@@ -44,25 +77,25 @@ local function ensureRecords()
         local draft = types.Activator.createRecordDraft({ name = name, model = model })
         return world.createRecord(draft).id
     end
-    recordIds.body = recordIds.body or make('Spidertron Body', C.MODELS.body)
-    recordIds.segment = recordIds.segment or make('Spidertron Leg', C.MODELS.segment)
-    recordIds.foot = recordIds.foot or make('Spidertron Foot', C.MODELS.foot)
-    recordIds.joint = recordIds.joint or make('Spidertron Joint', C.MODELS.joint)
-    recordIds.thruster = recordIds.thruster or make('Spidertron Thruster', C.MODELS.thruster)
+    recordIds.body = recordIds.body or make('', C.MODELS.body)
+    recordIds.segment = recordIds.segment or make('', C.MODELS.segment)
+    recordIds.foot = recordIds.foot or make('', C.MODELS.foot)
+    recordIds.joint = recordIds.joint or make('', C.MODELS.joint)
+    recordIds.thruster = recordIds.thruster or make('', C.MODELS.thruster)
     recordIds.cabin = recordIds.cabin or {}
     for i, item in ipairs(C.CABIN) do
         if not recordIds.cabin[i] then
             if item.kind == 'post' and not item.model then
                 recordIds.cabin[i] = recordIds.segment
             elseif item.kind == 'post' then
-                recordIds.cabin[i] = make('Spidertron Post', item.model)
+                recordIds.cabin[i] = make('', item.model)
             elseif item.kind == 'storage' or item.kind == 'cargo' then
                 local draft = types.Container.createRecordDraft({
                     name = item.name, model = item.model, weight = item.capacity or 400,
                 })
                 recordIds.cabin[i] = world.createRecord(draft).id
             else
-                recordIds.cabin[i] = make(item.name or 'Spidertron Cabin', item.model)
+                recordIds.cabin[i] = make(item.name or '', item.model)
             end
         end
     end
@@ -299,7 +332,7 @@ local function resolveBoltFx()
         castSound = field('castSound') or 'destruction cast',
         hitSound = field('areaSound') or field('hitSound') or 'destruction hit',
     }
-    local draft = types.Activator.createRecordDraft({ name = 'Spidertron Bolt', model = boltFx.model })
+    local draft = types.Activator.createRecordDraft({ name = '', model = boltFx.model })
     boltFx.record = world.createRecord(draft).id
     print(('[Spidertron] bolt fx for %s: model=%s hit=%s particle=%s sounds=%s/%s/%s'):format(W.EFFECT, boltFx.model,
         tostring(boltFx.hit), tostring(boltFx.particle), boltFx.castSound, boltFx.boltSound, boltFx.hitSound))
@@ -387,7 +420,7 @@ local function updateThrusterFx(dt, exhaust)
     end
 
     if not recordIds.exhaust then
-        local draft = types.Activator.createRecordDraft({ name = 'Spidertron Exhaust', model = C.THRUSTER_FX })
+        local draft = types.Activator.createRecordDraft({ name = '', model = C.THRUSTER_FX })
         recordIds.exhaust = world.createRecord(draft).id
     end
 
@@ -558,9 +591,12 @@ return {
             local stray = {}
             for _, o in pairs(bolts) do stray[#stray + 1] = o end
             for _, f in ipairs(fading) do stray[#stray + 1] = f.obj end
-            return { recordIds = recordIds, parts = parts, lastScale = lastScale, bolts = stray,
+            -- lastScale/lastLadderPose are render-dedup caches only; they are intentionally not
+            -- saved, so every part's scale is re-applied on the first pose after load (see onLoad).
+            return { recordIds = recordIds, parts = parts, bolts = stray,
                 cargoDetached = cargoDetached, cabinContents = CabinContents.save(),
-                podContents = PodContents.save(), podDoorMarker = podDoorMarker }
+                podContents = PodContents.save(), podDoorMarker = podDoorMarker,
+                remoteId = remoteId, remoteGranted = remoteGranted }
         end,
         onLoad = function(saved)
             CabinContents.load(saved and saved.cabinContents)
@@ -571,7 +607,12 @@ return {
             recordIds = saved.recordIds
             parts = saved.parts
             cargoDetached = saved.cargoDetached == true
-            lastScale = saved.lastScale or {}
+            remoteId = saved.remoteId
+            remoteGranted = saved.remoteGranted == true
+            -- Forget the scale cache so the next pose re-applies every part's scale, whatever
+            -- scale the engine restored the objects at (otherwise reused objects can keep a
+            -- stale/reset scale and the rig geometry fights the rider carry -> violent shaking).
+            lastScale = {}
             lastLadderPose = nil
             -- bolts in flight when saved: the flight state isn't saved, so remove them
             for _, o in ipairs(saved.bolts or {}) do
@@ -630,5 +671,6 @@ return {
             removeParts(false)
         end,
         Spidertron_Collision = function(data) setPlayerCollision(data.enabled) end,
+        Spidertron_GrantRemote = grantRemote,
     },
 }
