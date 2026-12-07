@@ -1,0 +1,634 @@
+-- Spidertron global script: owns the placeholder objects and applies poses
+-- computed by the player script (raycasts are only available in local scripts).
+
+local world = require('openmw.world')
+local core = require('openmw.core')
+local types = require('openmw.types')
+local util = require('openmw.util')
+local I = require('openmw.interfaces')
+local C = require('scripts.spidertron.config')
+local CabinContents = require('scripts.spidertron.cabin_contents')
+local PodContents = CabinContents.new()
+local podDoorMarker
+local reportPodParts = false
+
+local recordIds = nil -- { body=, segment=, foot=, cabin = { [i] = id } }
+local cargoDetached = false
+local cargoIndex = 1 + #C.LEG_ANGLES * 3 + C.CARGO_SLOT
+local ladderIndex = 1 + #C.LEG_ANGLES * 3 + C.CARGO_LADDER_SLOT
+local lastLadderPose
+local parts = nil -- [1]=body, upper/lower per leg, feet, then one per C.CABIN entry
+local pendingPose = nil
+local lastScale = {}
+local walking, thrusting = false, false
+local thrusterFxTime = 0
+local flames = {}
+local bolts = {} -- bolt id -> object
+local fading = {} -- exploded bolts kept briefly so their impact sound can finish: { obj, t }
+local pendingSounds, pendingFx = {}, {}
+local boltFx = nil -- resolved visuals/sounds of C.WEAPON.EFFECT
+local loopCheck = 0
+local playerCollision = true -- collision is on after any load (physics actor is rebuilt)
+
+-- Records are recreated when the models in config.lua change.
+local function modelSignature()
+    local parts = { C.MODELS.body, C.MODELS.segment, C.MODELS.foot, C.MODELS.joint or '', C.MODELS.thruster }
+    for _, item in ipairs(C.CABIN) do parts[#parts + 1] = (item.kind or '') .. ':' .. (item.model or '') end
+    return table.concat(parts, '|')
+end
+
+local function ensureRecords()
+    if recordIds and recordIds.signature ~= modelSignature() then recordIds = nil end
+    recordIds = recordIds or { signature = modelSignature() }
+    local function make(name, model)
+        local draft = types.Activator.createRecordDraft({ name = name, model = model })
+        return world.createRecord(draft).id
+    end
+    recordIds.body = recordIds.body or make('Spidertron Body', C.MODELS.body)
+    recordIds.segment = recordIds.segment or make('Spidertron Leg', C.MODELS.segment)
+    recordIds.foot = recordIds.foot or make('Spidertron Foot', C.MODELS.foot)
+    recordIds.joint = recordIds.joint or make('Spidertron Joint', C.MODELS.joint)
+    recordIds.thruster = recordIds.thruster or make('Spidertron Thruster', C.MODELS.thruster)
+    recordIds.cabin = recordIds.cabin or {}
+    for i, item in ipairs(C.CABIN) do
+        if not recordIds.cabin[i] then
+            if item.kind == 'post' and not item.model then
+                recordIds.cabin[i] = recordIds.segment
+            elseif item.kind == 'post' then
+                recordIds.cabin[i] = make('Spidertron Post', item.model)
+            elseif item.kind == 'storage' or item.kind == 'cargo' then
+                local draft = types.Container.createRecordDraft({
+                    name = item.name, model = item.model, weight = item.capacity or 400,
+                })
+                recordIds.cabin[i] = world.createRecord(draft).id
+            else
+                recordIds.cabin[i] = make(item.name or 'Spidertron Cabin', item.model)
+            end
+        end
+    end
+    return recordIds
+end
+
+-- Sounds are played here: local scripts may only play sounds on their own object.
+local function playSound(obj, file, opts)
+    if obj and obj:isValid() and obj.count > 0 then
+        local ok, err = pcall(core.sound.playSoundFile3d, file, obj, opts)
+        if not ok then print('[Spidertron] sound ' .. file .. ': ' .. tostring(err)) end
+    end
+end
+local function stopSound(obj, file)
+    if obj and obj:isValid() and obj.count > 0 then pcall(core.sound.stopSoundFile3d, file, obj) end
+end
+local function loopPlaying(obj, file)
+    local ok, playing = pcall(core.sound.isSoundFilePlaying, file, obj)
+    return ok and playing
+end
+
+local function removeThrusterFx()
+    for _, obj in pairs(flames) do
+        if obj:isValid() and obj.count > 0 then obj:remove() end
+    end
+    flames, thrusterFxTime = {}, 0
+end
+
+local function cabinExclusions()
+    local excluded = {}
+    for _, obj in ipairs(parts or {}) do excluded[obj.id] = true end
+    for _, obj in pairs(bolts) do excluded[obj.id] = true end
+    for _, entry in ipairs(fading) do excluded[entry.obj.id] = true end
+    for _, obj in pairs(flames) do excluded[obj.id] = true end
+    return excluded
+end
+
+-- Collect the cabin's containers before rebuilding so each keeps its contents.
+local function removeParts(keepStorage)
+    if not parts then return end
+    local body = parts[1]
+    if C.SOUND and body and body:isValid() and body.count > 0 then
+        stopSound(body, C.SOUND.hum)
+        stopSound(body, C.SOUND.walk)
+        stopSound(body, C.SOUND.thrust)
+    end
+    walking, thrusting = false, false
+    removeThrusterFx()
+    for id in pairs(bolts) do removeBolt(id) end
+    local retained = {}
+    local cabinStart = 1 + #C.LEG_ANGLES * 3
+    for i, obj in ipairs(parts) do
+        if obj:isValid() and obj.count > 0 then
+            local cabinIndex = i - cabinStart
+            local item = C.CABIN[cabinIndex]
+            if keepStorage and item and (item.kind == 'storage' or item.kind == 'cargo') and (item.kind == 'cargo' or obj.type == types.Container) then
+                retained[cabinIndex] = obj
+            else
+                obj:remove()
+            end
+        end
+    end
+    parts = nil
+    lastScale = {}
+    lastLadderPose = nil
+    pendingPose = nil
+    return retained
+end
+
+local function spawn(data)
+    local player = data.player
+    CabinContents.beforeRebuild(cabinExclusions())
+    if not cargoDetached then PodContents.beforeRebuild(cabinExclusions()) end
+    local oldStorage = removeParts(true) or {}
+    cargoDetached = data.cargoDetached == true and oldStorage[C.CARGO_SLOT] ~= nil
+    local ids = ensureRecords()
+    local base = data.pos or player.position
+    local cell = player.cell
+    local legCount = #C.LEG_ANGLES
+    parts = {}
+    local function place(recordId, offset, reuse)
+        local obj = reuse or world.createObject(recordId, 1)
+        -- Identity rotation and scale 1 so the player script can measure the mesh.
+        if reuse and reuse.scale ~= 1 then obj:setScale(1) end
+        obj:teleport(cell, base + offset, util.transform.identity)
+        parts[#parts + 1] = obj
+    end
+    place(ids.body, util.vector3(0, 0, C.CROUCH_HEIGHT + 60))
+    for i = 1, legCount do
+        local a = math.rad(C.LEG_ANGLES[i])
+        local dir = util.vector3(math.sin(a), math.cos(a), 0)
+        place(ids.segment, dir * 120 + util.vector3(0, 0, 60))
+        place(ids.segment, dir * 200 + util.vector3(0, 0, 60))
+    end
+    for i = 1, legCount do
+        local a = math.rad(C.LEG_ANGLES[i])
+        place(ids.foot, util.vector3(math.sin(a), math.cos(a), 0) * C.FOOT_RADIUS)
+    end
+    for i, item in ipairs(C.CABIN) do
+        local pos = item.pos or { 0, 0, 0 }
+        if i == C.CARGO_SLOT and cargoDetached then
+            parts[#parts + 1] = oldStorage[i]
+        else
+            place(ids.cabin[i], util.vector3(pos[1], pos[2], C.BODY_HEIGHT + 60 + pos[3]), oldStorage[i])
+        end
+    end
+    -- joints: a hip gear and a knee gear per leg
+    for i = 1, legCount * 2 do
+        place(ids.joint, util.vector3(0, 0, C.BODY_HEIGHT + 120 + i * 5))
+    end
+    for i = 1, legCount do
+        place(ids.thruster, util.vector3(0, 0, C.BODY_HEIGHT + 80 + i * 5))
+    end
+    print(('[Spidertron] spawned %d parts at %s'):format(#parts, tostring(base)))
+    player:sendEvent('Spidertron_Spawned', { parts = parts, legCount = legCount, cargoDetached = cargoDetached })
+end
+
+-- Carry the rider with MWScript SetPos (script `spdr_setppos` in Spidertron.esp),
+-- the Aetherian Airships method: Lua teleport of the player reloads the cell each call.
+-- yawDelta (radians) is added to the player's live angle, so mouse look is preserved.
+local warnedNoBridge = false
+local function setPlayerPosition(pos, yawDelta)
+    local scr = world.mwscript.getGlobalScript('spdr_setppos', world.players[1])
+    if not scr then
+        if not warnedNoBridge then
+            print('[Spidertron] spdr_setppos not found: enable Spidertron.esp')
+            warnedNoBridge = true
+        end
+        return
+    end
+    local v = scr.variables
+    v.px = pos.x
+    v.py = pos.y
+    v.pz = pos.z
+    local pending = v.domove == 1 and (v.pr or 0) or 0
+    v.pr = pending + math.deg(yawDelta or 0)
+    v.domove = 1
+end
+
+local cabinActions = {
+    seat = 'Spidertron_RequestMount',
+    console = 'Spidertron_Console',
+    upgrade = 'Spidertron_Upgrade',
+    ladder = 'Spidertron_ClimbCargoLadder',
+}
+
+I.Activation.addHandlerForType(types.Activator, function(obj, actor)
+    if actor.type ~= types.Player or not parts then return end
+    if obj == parts[1] then
+        actor:sendEvent(cabinActions.seat)
+        return false
+    end
+    local cabinStart = 1 + #C.LEG_ANGLES * 3
+    for i, item in ipairs(C.CABIN) do
+        local event = cabinActions[item.kind]
+        if event and obj == parts[cabinStart + i] then
+            actor:sendEvent(event)
+            return false
+        end
+    end
+end)
+
+-- Player collision is toggled by the bridge script (`tcl`); track the state here.
+local function setPlayerCollision(enabled)
+    if enabled == playerCollision then return end
+    local scr = world.mwscript.getGlobalScript('spdr_setppos', world.players[1])
+    if not scr then return end
+    local v = scr.variables
+    -- A toggle already queued this frame cancels out instead of toggling twice.
+    v.tclreq = (v.tclreq == 1) and 0 or 1
+    playerCollision = enabled
+end
+
+-- Engine, walking machinery and exhaust loops on the chassis.
+local function updateLoops(dt, force)
+    local S = C.SOUND
+    local body = parts and parts[1]
+    if not (S and S.enabled and body and body:isValid() and body.count > 0) then return end
+    loopCheck = loopCheck - dt
+    if loopCheck > 0 and not force then return end
+    loopCheck = 1 -- loops stop on cell changes; re-check every second
+    local vol = S.volume or 1
+    if S.hum and not loopPlaying(body, S.hum) then
+        playSound(body, S.hum, { volume = (S.humVolume or 1) * vol, loop = true })
+    end
+    if S.walk then
+        local playing = loopPlaying(body, S.walk)
+        if walking and not playing then
+            playSound(body, S.walk, { volume = (S.walkVolume or 1) * vol, loop = true })
+        elseif not walking and playing then
+            stopSound(body, S.walk)
+        end
+    end
+    if S.thrust then
+        local playing = loopPlaying(body, S.thrust)
+        if thrusting and not playing then
+            playSound(body, S.thrust, {
+                volume = (S.thrustVolume or 1) * vol, pitch = S.thrustPitch or 1, loop = true,
+            })
+        elseif not thrusting and playing then
+            stopSound(body, S.thrust)
+        end
+    end
+end
+
+---------------------------------------------------------------------------
+-- Weapon bolts (simulated by the player script, shown here)
+---------------------------------------------------------------------------
+
+local function recordModel(id)
+    if not id or id == '' then return nil end
+    for _, t in ipairs({ types.Weapon, types.Static, types.Activator, types.Light }) do
+        local ok, r = pcall(function() return t.records[id] end)
+        if ok and r and r.model and r.model ~= '' then return r.model end
+    end
+    return nil
+end
+
+local function resolveBoltFx()
+    if boltFx then return boltFx end
+    local W = C.WEAPON
+    local eff = nil
+    pcall(function() eff = core.magic.effects.records[W.EFFECT] end)
+    local function field(name)
+        local ok, v = pcall(function() return eff and eff[name] end)
+        if ok and v and tostring(v) ~= '' then return tostring(v) end
+        return nil
+    end
+    boltFx = {
+        model = recordModel(field('bolt')) or 'meshes/w/magic_target.nif',
+        hit = recordModel(field('areaStatic')) or recordModel(field('hitStatic')),
+        particle = field('particle'),
+        boltSound = field('boltSound') or 'destruction bolt',
+        castSound = field('castSound') or 'destruction cast',
+        hitSound = field('areaSound') or field('hitSound') or 'destruction hit',
+    }
+    local draft = types.Activator.createRecordDraft({ name = 'Spidertron Bolt', model = boltFx.model })
+    boltFx.record = world.createRecord(draft).id
+    print(('[Spidertron] bolt fx for %s: model=%s hit=%s particle=%s sounds=%s/%s/%s'):format(W.EFFECT, boltFx.model,
+        tostring(boltFx.hit), tostring(boltFx.particle), boltFx.castSound, boltFx.boltSound, boltFx.hitSound))
+    return boltFx
+end
+
+local function playSoundId(id, obj, opts)
+    if id and obj and obj:isValid() and obj.count > 0 then pcall(core.sound.playSound3d, id, obj, opts) end
+end
+
+local function removeBolt(id)
+    local obj = bolts[id]
+    bolts[id] = nil
+    if obj and obj:isValid() and obj.count > 0 then obj:remove() end
+end
+
+local function boltRotation(dir)
+    local yaw = math.atan2(dir.x, dir.y)
+    local pitch = math.asin(math.max(-1, math.min(1, dir.z)))
+    return util.transform.rotateZ(yaw) * util.transform.rotateX(-pitch)
+end
+
+local function updateBolts(dt, list, fx, haveList)
+    local body = parts and parts[1]
+    if not (body and body:isValid()) then return end
+    local W = C.WEAPON
+    local bfx = (list or #fx > 0) and resolveBoltFx()
+    for _, e in ipairs(fx) do
+        if e.kind == 'launch' then
+            playSoundId(bfx.castSound, body, { volume = 0.8, pitch = 0.9 + math.random() * 0.2 })
+        elseif e.kind == 'explode' then
+            if bfx.hit then
+                pcall(world.vfx.spawn, bfx.hit, e.pos, { particleTextureOverride = bfx.particle, scale = W.FX_SCALE })
+            end
+            local obj = bolts[e.id]
+            bolts[e.id] = nil
+            local target = e.target
+            if target and target:isValid() and target.count > 0 then
+                playSoundId(bfx.hitSound, target)
+                if obj and obj:isValid() and obj.count > 0 then obj:remove() end
+            elseif obj and obj:isValid() and obj.count > 0 then
+                -- no one to attach the sound to: keep the bolt a moment (shrunk) while it plays
+                pcall(core.sound.stopSound3d, bfx.boltSound, obj)
+                playSoundId(bfx.hitSound, obj)
+                obj:teleport(obj.cell, e.pos)
+                obj:setScale((C.WEAPON.BOLT_SCALE or 1) * 0.3)
+                fading[#fading + 1] = { obj = obj, t = 1.2 }
+            end
+        end
+    end
+    if list then
+        for id, b in pairs(list) do
+            local obj = bolts[id]
+            local rot = boltRotation(b.dir)
+            if not obj then
+                obj = world.createObject(bfx.record, 1)
+                obj:teleport(body.cell, b.pos, rot)
+                obj:setScale(C.WEAPON.BOLT_SCALE or 1)
+                bolts[id] = obj
+                playSoundId(bfx.boltSound, obj, { loop = true, volume = 0.7 })
+            elseif obj:isValid() and obj.count > 0 then
+                obj:teleport(obj.cell, b.pos, rot)
+            end
+        end
+    end
+    if haveList then
+        for id in pairs(bolts) do
+            if not (list and list[id]) then removeBolt(id) end
+        end
+    end
+    for i = #fading, 1, -1 do
+        local f = fading[i]
+        f.t = f.t - dt
+        if f.t <= 0 then
+            if f.obj:isValid() and f.obj.count > 0 then f.obj:remove() end
+            table.remove(fading, i)
+        end
+    end
+end
+
+local function updateThrusterFx(dt, exhaust)
+    if not exhaust then
+        if next(flames) then removeThrusterFx() end
+        return
+    end
+
+    if not recordIds.exhaust then
+        local draft = types.Activator.createRecordDraft({ name = 'Spidertron Exhaust', model = C.THRUSTER_FX })
+        recordIds.exhaust = world.createRecord(draft).id
+    end
+
+    thrusterFxTime = (thrusterFxTime + dt) % (2 * math.pi)
+    local cell = parts[1].cell
+    for i, pos in ipairs(exhaust) do
+        local obj = flames[i]
+        if not obj or not obj:isValid() or obj.count == 0 then
+            obj = world.createObject(recordIds.exhaust, 1)
+            obj:setSaveState(false)
+            flames[i] = obj
+        end
+        local flicker = math.sin(thrusterFxTime * 24 + i * 2.4)
+        obj:setScale(0.84 + flicker * 0.07)
+        obj:teleport(cell, pos, util.transform.identity)
+    end
+end
+
+local function ladderPoseChanged(obj, pose)
+    if not lastLadderPose or not obj.enabled then return true end
+    if (pose.pos - lastLadderPose.pos):length() > 0.05
+        or math.abs(pose.scale - lastLadderPose.scale) > 0.0005 then return true end
+    local up, right = util.vector3(0, 0, 1), util.vector3(1, 0, 0)
+    return (pose.rot * up - lastLadderPose.rot * up):length() > 0.0005
+        or (pose.rot * right - lastLadderPose.rot * right):length() > 0.0005
+end
+
+local function findCargoPod(body, oldPod, aim)
+    local cell, pos = body.cell, body.position
+    local best, bestScore
+    local range = C.CARGO_SEARCH_RADIUS
+    local function consider(obj)
+        local offset = obj.position - pos
+        local distance = math.sqrt(offset.x^2 + offset.y^2)
+        if distance > range then return end
+        local score = aim and (obj.position - aim):length() < 300 and distance - range - 1 or distance
+        if not bestScore or score < bestScore then best, bestScore = obj, score end
+    end
+    local function scan(source)
+        for _, obj in ipairs(source:getAll(types.Static)) do
+            if obj.recordId == 'aa_spidertron_pod_open' and obj.enabled then consider(obj) end
+        end
+        for _, obj in ipairs(source:getAll(types.Container)) do
+            local record = types.Container.record(obj)
+            local model = record and record.model
+            if obj.enabled and model and model:lower():gsub(string.char(92), '/'):match('/spidertron/cargo_pod%.nif$') then
+                consider(obj)
+            end
+        end
+    end
+    if oldPod and oldPod:isValid() and oldPod.cell and cell:isInSameSpace(oldPod) then consider(oldPod) end
+    if cell.isExterior then
+        for x = math.floor((pos.x - range) / 8192), math.floor((pos.x + range) / 8192) do
+            for y = math.floor((pos.y - range) / 8192), math.floor((pos.y + range) / 8192) do
+                scan(world.getExteriorCell(x, y, cell))
+            end
+        end
+    else
+        scan(cell)
+    end
+    return best
+end
+
+local function cargoDoor(pod)
+    local groups, doors = I.AA_Build_Group, I.AA_CellGen_2_CellCopy_DoorTP
+    if not groups or not doors then return nil end
+    for _, door in ipairs(groups.getObjectGroupforObject(pod) or {}) do
+        if door:isValid() and door ~= pod then
+            local pos, yaw = doors.getArrivalMarkerForDoor(door)
+            if pos then
+                local inverse = pod.rotation:inverse()
+                return {
+                    door = door, offset = inverse * (door.position - pod.position),
+                    rotation = inverse * door.rotation, arrival = inverse * (pos - pod.position),
+                    arrivalFacing = inverse * (util.transform.rotateZ(yaw) * util.vector3(0, 1, 0)),
+                }
+            end
+        end
+    end
+end
+
+local function moveCargoDoor(cell, pos, rot)
+    local marker = podDoorMarker
+    if not marker or not marker.door:isValid() then return end
+    local door, target = marker.door, pos + rot * marker.offset
+    local rotation = rot * marker.rotation
+    local fwd = util.vector3(0, 1, 0)
+    if (door.position - target):length() < 0.01 and (door.rotation * fwd - rotation * fwd):length() < 0.0001
+        and door.cell and door.cell.id == cell.id then return end
+    door:teleport(cell, target, rotation)
+    local facing = rot * marker.arrivalFacing
+    if cell.isExterior then
+        cell = world.getExteriorCell(math.floor(target.x / 8192), math.floor(target.y / 8192), cell)
+    end
+    I.AA_CellGen_2_CellCopy_DoorTP.updateDoorPos(door.id, pos + rot * marker.arrival,
+        math.atan2(facing.x, facing.y), cell.name)
+end
+
+local function movePodContents(pod, pos, rot, dt)
+    local excluded = cabinExclusions()
+    if podDoorMarker then excluded[podDoorMarker.door.id] = true end
+    PodContents.update({ origin = pos, rotation = rot, height = C.CARGO_HEIGHT - 8, deck = 2 },
+        pod.cell, dt, excluded)
+end
+
+local function applyPose(dt)
+    local data = pendingPose
+    pendingPose = nil
+    updateLoops(dt or 0, false)
+    local fx = pendingFx
+    pendingFx = {}
+    if not parts then return end
+    updateBolts(dt or 0, data and data.bolts, fx, data ~= nil)
+    local sounds = pendingSounds
+    pendingSounds = {}
+    for _, snd in ipairs(sounds) do
+        playSound(parts[snd.part], snd.file, { volume = snd.volume, pitch = snd.pitch })
+    end
+    if not data then return end
+    updateThrusterFx(dt or 0, data.exhaust)
+    local nextWalking, nextThrusting = data.walking == true, data.exhaust ~= nil
+    if nextWalking ~= walking or nextThrusting ~= thrusting then
+        walking, thrusting = nextWalking, nextThrusting
+        updateLoops(0, true)
+    end
+    if data.rider then setPlayerPosition(data.rider.pos, data.rider.yawDelta) end
+    local body = parts[1]
+    if data.cabin and body and body:isValid() and body.cell then
+        CabinContents.update(data.cabin, body.cell, dt or 0, cabinExclusions())
+        local ids = CabinContents.changedIds()
+        if ids then world.players[1]:sendEvent('Spidertron_CabinContents', ids) end
+    end
+    local pod, podPose = parts[cargoIndex], data.parts[cargoIndex]
+    if not cargoDetached and podPose and pod and pod:isValid() and pod.cell then
+        movePodContents(pod, podPose.pos, podPose.rot, dt or 0)
+        moveCargoDoor(pod.cell, podPose.pos, podPose.rot)
+        local ids = PodContents.changedIds()
+        if ids or reportPodParts then
+            local carried = {}
+            for id in pairs(ids or {}) do carried[id] = true end
+            if podDoorMarker then carried[podDoorMarker.door.id] = true end
+            world.players[1]:sendEvent('Spidertron_PodContents', carried)
+            reportPodParts = false
+        end
+    end
+    for i, p in pairs(data.parts) do
+        local obj = parts[i]
+        if obj and obj:isValid() and obj.count > 0 and (i ~= cargoIndex or not cargoDetached) then
+            if p.hidden then
+                if obj.enabled then obj.enabled = false end
+            elseif i ~= ladderIndex or ladderPoseChanged(obj, p) then
+                local scaleTolerance = i == ladderIndex and 0.0005 or 0.01
+                if p.scale and math.abs((lastScale[i] or 1) - p.scale) > scaleTolerance * p.scale then
+                    obj:setScale(p.scale)
+                    lastScale[i] = p.scale
+                end
+                obj:teleport(obj.cell, p.pos, p.rot)
+                if i == ladderIndex then lastLadderPose = p end
+            end
+        end
+    end
+end
+
+return {
+    engineHandlers = {
+        onUpdate = applyPose,
+        onSave = function()
+            local stray = {}
+            for _, o in pairs(bolts) do stray[#stray + 1] = o end
+            for _, f in ipairs(fading) do stray[#stray + 1] = f.obj end
+            return { recordIds = recordIds, parts = parts, lastScale = lastScale, bolts = stray,
+                cargoDetached = cargoDetached, cabinContents = CabinContents.save(),
+                podContents = PodContents.save(), podDoorMarker = podDoorMarker }
+        end,
+        onLoad = function(saved)
+            CabinContents.load(saved and saved.cabinContents)
+            PodContents.load(saved and saved.podContents)
+            podDoorMarker = saved and saved.podDoorMarker
+            reportPodParts = podDoorMarker ~= nil
+            if not saved then return end
+            recordIds = saved.recordIds
+            parts = saved.parts
+            cargoDetached = saved.cargoDetached == true
+            lastScale = saved.lastScale or {}
+            lastLadderPose = nil
+            -- bolts in flight when saved: the flight state isn't saved, so remove them
+            for _, o in ipairs(saved.bolts or {}) do
+                if o:isValid() and o.count > 0 then o:remove() end
+            end
+        end,
+    },
+    eventHandlers = {
+        Spidertron_Spawn = spawn,
+        Spidertron_CabinPlacement = function(obj)
+            CabinContents.onPlacement(obj)
+            if not cargoDetached then PodContents.onPlacement(obj) end
+        end,
+        Spidertron_FindCargo = function(data)
+            local body = parts and parts[1]
+            local pod = cargoDetached and body and body:isValid() and body.cell
+                and findCargoPod(body, parts[cargoIndex], data.aim)
+            data.player:sendEvent('Spidertron_CargoFound', pod or false)
+        end,
+        Spidertron_CargoCoupler = function(data)
+            local pod = data.pod or (parts and parts[cargoIndex])
+            if not parts or not pod or not pod:isValid() or not pod.cell then return end
+            if parts[cargoIndex] ~= pod then
+                parts[cargoIndex] = pod
+                podDoorMarker = cargoDoor(pod)
+                lastScale[cargoIndex] = nil
+            end
+            cargoDetached = data.detached == true
+            pendingPose = nil
+            PodContents.reset()
+            reportPodParts = not cargoDetached
+            if cargoDetached then
+                movePodContents(pod, pod.position, pod.rotation, 0)
+                movePodContents(pod, data.position, pod.rotation, 0)
+                moveCargoDoor(pod.cell, data.position, pod.rotation)
+                pod:teleport(pod.cell, data.position, pod.rotation)
+                PodContents.reset()
+                world.players[1]:sendEvent('Spidertron_PodContents', {})
+            else
+                movePodContents(pod, pod.position, pod.rotation, 0)
+            end
+        end,
+        Spidertron_Pose = function(pose)
+            -- poses replace each other, but one-off sounds/effects must not be lost
+            for _, snd in ipairs(pose.sounds or {}) do pendingSounds[#pendingSounds + 1] = snd end
+            for _, e in ipairs(pose.fx or {}) do pendingFx[#pendingFx + 1] = e end
+            pendingPose = pose
+        end,
+        Spidertron_TeleportPlayer = function(data)
+            data.player:teleport(data.player.cell, data.pos, { onGround = data.onGround == true })
+        end,
+        Spidertron_Remove = function()
+            CabinContents.reset()
+            PodContents.reset()
+            podDoorMarker = nil
+            removeParts(false)
+        end,
+        Spidertron_Collision = function(data) setPlayerCollision(data.enabled) end,
+    },
+}

@@ -1,0 +1,2 @@
+GLOBAL: scripts/spidertron/global.lua
+PLAYER: scripts/spidertron/player.lua
