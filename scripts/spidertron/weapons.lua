@@ -17,7 +17,9 @@ local types = require('openmw.types')
 local util = require('openmw.util')
 local core = require('openmw.core')
 local camera = require('openmw.camera')
+local ui = require('openmw.ui')
 local C = require('scripts.spidertron.config')
+local power = require('scripts.spidertron.power')
 
 local W = C.WEAPON
 local v3 = util.vector3
@@ -85,6 +87,16 @@ function M.isHostile(a)
     return false
 end
 
+-- Friendly-fire block: may we fire on / damage this actor? A peaceful NPC is off limits
+-- (they have to be fighting you -- a recent attacker, or weapon drawn with high Fight -- to
+-- count as hostile). Creatures are always fair game. W.FRIENDLY_FIRE = true disables the block.
+function M.canTarget(a)
+    if a == self.object or not alive(a) or not types.Actor.objectIsInstance(a) then return false end
+    if W.FRIENDLY_FIRE then return true end
+    if types.NPC.objectIsInstance(a) then return M.isHostile(a) end
+    return true
+end
+
 -- Called from the player's onHit handler: remember who attacked us.
 function M.onPlayerHit(attack)
     local a = attack and attack.attacker
@@ -103,16 +115,20 @@ local function nearestHostile(from)
 end
 
 -- What the crosshair points at (riding camera): an actor near the line of sight, or a spot.
+-- Third return value is a protected actor the crosshair sits directly on but friendly fire
+-- won't let us shoot, so the caller can hold fire and say why instead of lobbing a bolt past
+-- them at the scenery behind.
 local function crosshairTarget()
     local from = camera.getPosition()
     local dir = camera.viewportToWorldVector(util.vector2(0.5, 0.5)):normalize()
     local hit = cast(from, from + dir * W.RANGE, SOLID_AND_ACTORS)
     if hit and hit.hitObject and types.Actor.objectIsInstance(hit.hitObject) then
-        return hit.hitObject, nil
+        if M.canTarget(hit.hitObject) then return hit.hitObject, nil end
+        return nil, nil, hit.hitObject -- aimed straight at someone we won't fire on
     end
     local best, bestA = nil, math.rad(W.AIM_CONE)
     for _, a in ipairs(nearby.actors) do
-        if a ~= self.object and alive(a) then
+        if M.canTarget(a) then
             local to = aimPoint(a) - from
             local d = to:length()
             if d < W.RANGE and d > 1 then
@@ -194,21 +210,14 @@ end
 -- Firing and explosions
 ---------------------------------------------------------------------------
 
-local function launch(target, point, k)
+local function launch(target, point)
     local muzzle = ctx.muzzle()
     if not muzzle then return end
     local id = M.nextId
     M.nextId = M.nextId + 1
     local goal = target and aimPoint(target) or point
-    local toGoal = goal - muzzle
-    local flatTo = v3(toGoal.x, toGoal.y, 0)
-    flatTo = flatTo:length() > 1 and flatTo:normalize() or v3(0, 1, 0)
-    -- out of the roof: mostly up, leaning toward the target, fanned per shot
-    local side = v3(flatTo.y, -flatTo.x, 0)
-    local spread = (k - (W.VOLLEY + 1) / 2) * W.LAUNCH_SPREAD
-    local dir = (UP * 1.0 + flatTo * W.LAUNCH_LEAN + side * spread):normalize()
     M.projectiles[id] = {
-        id = id, pos = muzzle, dir = dir, speed = W.LAUNCH_SPEED, t = 0,
+        id = id, pos = muzzle, dir = UP, speed = W.LAUNCH_SPEED, t = 0,
         target = target, point = goal, replan = 0,
     }
     M.fx[#M.fx + 1] = { kind = 'launch', id = id, pos = muzzle }
@@ -218,7 +227,7 @@ local function explode(b, pos, hitObj)
     M.projectiles[b.id] = nil
     -- the target (if reached) plus any hostiles in the blast take damage
     local hurt = {}
-    if hitObj and types.Actor.objectIsInstance(hitObj) and alive(hitObj) and hitObj ~= self.object then
+    if hitObj and M.canTarget(hitObj) then
         hurt[hitObj.id] = { obj = hitObj, f = 1 }
     end
     if b.target and alive(b.target) and (aimPoint(b.target) - pos):length() < W.SPLASH_RADIUS then
@@ -246,19 +255,34 @@ end
 -- Start a volley at a target actor (or a point, if target is nil). Manual fire has no
 -- rate limit (volleys can overlap); the auto-turret waits W.TURRET_COOLDOWN between volleys.
 function M.fire(target, point, turret)
+    -- Power gate: a volley costs DRAIN_ROCKET per bolt. The turret just holds fire when low;
+    -- manual fire says why (but not for the turret, which fires constantly).
+    local cost = (C.POWER.DRAIN_ROCKET or 0) * W.VOLLEY
+    if not power.canAfford(cost) then
+        if not turret then ui.showMessage('Spidertron: not enough power to fire') end
+        return false
+    end
     if turret then
         if M.cooldown > 0 then return false end
         M.cooldown = W.TURRET_COOLDOWN
     end
+    power.draw(cost, 'Rockets')
     for k = 1, W.VOLLEY do
-        M.queue[#M.queue + 1] = { t = (k - 1) * W.VOLLEY_INTERVAL, target = target, point = point, k = k }
+        M.queue[#M.queue + 1] = { t = (k - 1) * W.VOLLEY_INTERVAL, target = target, point = point }
     end
     return true
 end
 
--- Manual fire (riding): at whatever the crosshair points at.
+-- Manual fire (riding or remote): at whatever the crosshair points at. Friendly fire holds
+-- the shot if you're aiming straight at an NPC who isn't fighting you.
 function M.fireManual()
-    local target, point = crosshairTarget()
+    local target, point, blocked = crosshairTarget()
+    if blocked then
+        local ok, name = pcall(function() return types.NPC.record(blocked).name end)
+        ui.showMessage(('Spidertron: holding fire -- %s isn\'t hostile'):format(
+            (ok and name and name ~= '') and name or 'that target'))
+        return false
+    end
     if target and types.Actor.objectIsInstance(target) then M.aggro[target.id] = { obj = target, t = now() } end
     return M.fire(target, point)
 end
@@ -335,7 +359,7 @@ function M.update(dt, active)
         q.t = q.t - dt
         if q.t <= 0 then
             table.remove(M.queue, i)
-            if active and (not q.target or alive(q.target)) then launch(q.target, q.point, q.k) end
+            if active and (not q.target or alive(q.target)) then launch(q.target, q.point) end
         end
     end
     -- turret
@@ -352,7 +376,10 @@ function M.poseData()
     local out = nil
     for id, b in pairs(M.projectiles) do
         out = out or {}
-        out[id] = { pos = b.pos, dir = b.dir }
+        -- Clear the narrow shaft at launch, then expand to the full flight size.
+        local growth = math.max(0, math.min(1, (b.t - 0.04) / 0.12))
+        local scale = W.BOLT_SCALE * (W.LAUNCH_MODEL_SCALE + (1 - W.LAUNCH_MODEL_SCALE) * growth)
+        out[id] = { pos = b.pos, dir = b.dir, scale = scale }
     end
     return out
 end

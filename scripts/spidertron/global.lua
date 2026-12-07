@@ -7,6 +7,7 @@ local types = require('openmw.types')
 local util = require('openmw.util')
 local I = require('openmw.interfaces')
 local C = require('scripts.spidertron.config')
+local fuelValue = require('scripts.spidertron.fuel')
 local CabinContents = require('scripts.spidertron.cabin_contents')
 local PodContents = CabinContents.new()
 local podDoorMarker
@@ -17,6 +18,7 @@ local cargoDetached = false
 local cargoIndex = 1 + #C.LEG_ANGLES * 3 + C.CARGO_SLOT
 local ladderIndex = 1 + #C.LEG_ANGLES * 3 + C.CARGO_LADDER_SLOT
 local lastLadderPose
+local replaceLegPipes
 local parts = nil -- [1]=body, upper/lower per leg, feet, then one per C.CABIN entry
 local pendingPose = nil
 local lastScale = {}
@@ -57,6 +59,8 @@ local walking, thrusting = false, false
 local thrusterFxTime = 0
 local flames = {}
 local bolts = {} -- bolt id -> object
+local boltTrails = {}
+local removeBolt
 local fading = {} -- exploded bolts kept briefly so their impact sound can finish: { obj, t }
 local pendingSounds, pendingFx = {}, {}
 local boltFx = nil -- resolved visuals/sounds of C.WEAPON.EFFECT
@@ -128,6 +132,7 @@ local function cabinExclusions()
     local excluded = {}
     for _, obj in ipairs(parts or {}) do excluded[obj.id] = true end
     for _, obj in pairs(bolts) do excluded[obj.id] = true end
+    for _, obj in pairs(boltTrails) do excluded[obj.id] = true end
     for _, entry in ipairs(fading) do excluded[entry.obj.id] = true end
     for _, obj in pairs(flames) do excluded[obj.id] = true end
     return excluded
@@ -325,7 +330,9 @@ local function resolveBoltFx()
         return nil
     end
     boltFx = {
-        model = recordModel(field('bolt')) or 'meshes/w/magic_target.nif',
+        -- The flying projectile is the custom missile mesh; the effect only supplies the
+        -- explosion fireball, colours and sounds.
+        model = W.BOLT_MODEL or recordModel(field('bolt')) or 'meshes/w/magic_target.nif',
         hit = recordModel(field('areaStatic')) or recordModel(field('hitStatic')),
         particle = field('particle'),
         boltSound = field('boltSound') or 'destruction bolt',
@@ -334,6 +341,9 @@ local function resolveBoltFx()
     }
     local draft = types.Activator.createRecordDraft({ name = '', model = boltFx.model })
     boltFx.record = world.createRecord(draft).id
+    boltFx.trail = world.createRecord(types.Activator.createRecordDraft({
+        name = '', model = C.THRUSTER_FX,
+    })).id
     print(('[Spidertron] bolt fx for %s: model=%s hit=%s particle=%s sounds=%s/%s/%s'):format(W.EFFECT, boltFx.model,
         tostring(boltFx.hit), tostring(boltFx.particle), boltFx.castSound, boltFx.boltSound, boltFx.hitSound))
     return boltFx
@@ -343,16 +353,30 @@ local function playSoundId(id, obj, opts)
     if id and obj and obj:isValid() and obj.count > 0 then pcall(core.sound.playSound3d, id, obj, opts) end
 end
 
-local function removeBolt(id)
-    local obj = bolts[id]
-    bolts[id] = nil
-    if obj and obj:isValid() and obj.count > 0 then obj:remove() end
+local function removeBoltTrail(id)
+    local trail = boltTrails[id]
+    boltTrails[id] = nil
+    if trail and trail:isValid() and trail.count > 0 then trail:remove() end
 end
 
+removeBolt = function(id)
+    removeBoltTrail(id)
+    local obj = bolts[id]
+    bolts[id] = nil
+    if obj and obj:isValid() and obj.count > 0 then
+        stopSound(obj, C.WEAPON.TRAIL_SOUND)
+        obj:remove()
+    end
+end
+
+-- Orient the missile so its nose points along its flight direction, rotating with the path.
+-- Offsets (config, degrees) correct a mesh whose nose isn't modelled pointing +Y.
 local function boltRotation(dir)
-    local yaw = math.atan2(dir.x, dir.y)
-    local pitch = math.asin(math.max(-1, math.min(1, dir.z)))
+    local W = C.WEAPON
+    local yaw = math.atan2(dir.x, dir.y) + math.rad(W.BOLT_YAW_OFFSET or 0)
+    local pitch = math.asin(math.max(-1, math.min(1, dir.z))) - math.rad(W.BOLT_PITCH_OFFSET or 0)
     return util.transform.rotateZ(yaw) * util.transform.rotateX(-pitch)
+        * util.transform.rotateY(math.rad(W.BOLT_ROLL_OFFSET or 0))
 end
 
 local function updateBolts(dt, list, fx, haveList)
@@ -369,13 +393,14 @@ local function updateBolts(dt, list, fx, haveList)
             end
             local obj = bolts[e.id]
             bolts[e.id] = nil
+            removeBoltTrail(e.id)
+            stopSound(obj, W.TRAIL_SOUND)
             local target = e.target
             if target and target:isValid() and target.count > 0 then
                 playSoundId(bfx.hitSound, target)
                 if obj and obj:isValid() and obj.count > 0 then obj:remove() end
             elseif obj and obj:isValid() and obj.count > 0 then
                 -- no one to attach the sound to: keep the bolt a moment (shrunk) while it plays
-                pcall(core.sound.stopSound3d, bfx.boltSound, obj)
                 playSoundId(bfx.hitSound, obj)
                 obj:teleport(obj.cell, e.pos)
                 obj:setScale((C.WEAPON.BOLT_SCALE or 1) * 0.3)
@@ -390,12 +415,25 @@ local function updateBolts(dt, list, fx, haveList)
             if not obj then
                 obj = world.createObject(bfx.record, 1)
                 obj:teleport(body.cell, b.pos, rot)
-                obj:setScale(C.WEAPON.BOLT_SCALE or 1)
                 bolts[id] = obj
-                playSoundId(bfx.boltSound, obj, { loop = true, volume = 0.7 })
+                if C.SOUND.enabled then
+                    playSound(obj, W.TRAIL_SOUND, {
+                        loop = true, volume = W.TRAIL_VOLUME * C.SOUND.volume, pitch = 1.15,
+                    })
+                end
             elseif obj:isValid() and obj.count > 0 then
                 obj:teleport(obj.cell, b.pos, rot)
             end
+            obj:setScale(b.scale)
+            local trail = boltTrails[id]
+            if not trail then
+                trail = world.createObject(bfx.trail, 1)
+                trail:setSaveState(false)
+                boltTrails[id] = trail
+            end
+            trail:setScale(W.TRAIL_SCALE * b.scale)
+            local tail = b.pos + rot * util.vector3(0, -W.BOLT_TAIL_LENGTH * b.scale, 0)
+            trail:teleport(body.cell, tail, rot * util.transform.rotateX(math.pi / 2))
         end
     end
     if haveList then
@@ -566,9 +604,26 @@ local function applyPose(dt)
             reportPodParts = false
         end
     end
+    local replaced
+    if replaceLegPipes then
+        local segment = ensureRecords().segment
+        replaced = {}
+        for i = 2, 1 + #C.LEG_ANGLES * 2 do
+            local obj, pose = parts[i], data.parts[i]
+            if obj and obj:isValid() and obj.cell and pose and obj.recordId ~= segment then
+                local newPipe = world.createObject(segment, 1)
+                newPipe:teleport(obj.cell, pose.pos, pose.rot)
+                if pose.scale then newPipe:setScale(pose.scale) end
+                obj:remove()
+                parts[i], replaced[i], lastScale[i] = newPipe, newPipe, pose.scale
+            end
+        end
+        replaceLegPipes = false
+        if next(replaced) then world.players[1]:sendEvent('Spidertron_LegPipesReplaced', replaced) end
+    end
     for i, p in pairs(data.parts) do
         local obj = parts[i]
-        if obj and obj:isValid() and obj.count > 0 and (i ~= cargoIndex or not cargoDetached) then
+        if (not replaced or not replaced[i]) and obj and obj:isValid() and obj.count > 0 and (i ~= cargoIndex or not cargoDetached) then
             if p.hidden then
                 if obj.enabled then obj.enabled = false end
             elseif i ~= ladderIndex or ladderPoseChanged(obj, p) then
@@ -605,6 +660,7 @@ return {
             reportPodParts = podDoorMarker ~= nil
             if not saved then return end
             recordIds = saved.recordIds
+            replaceLegPipes = recordIds and recordIds.signature ~= modelSignature()
             parts = saved.parts
             cargoDetached = saved.cargoDetached == true
             remoteId = saved.remoteId
@@ -672,5 +728,37 @@ return {
         end,
         Spidertron_Collision = function(data) setPlayerCollision(data.enabled) end,
         Spidertron_GrantRemote = grantRemote,
+        Spidertron_PowerTransaction = function(data)
+            local player = world.players[1]
+            if not player or not data then return end
+            local inventory = types.Actor.inventory(player)
+            local result = { kind = data.upgrade or 'fuel', ok = false }
+            if data.upgrade then
+                local upgrade = C.POWER.UPGRADES[data.upgrade]
+                local cost = data.cost
+                if upgrade and type(cost) == 'number' and cost > 0 and cost % 1 == 0
+                    and inventory:countOf('gold_001') >= cost then
+                    for _, stack in ipairs(inventory:getAll()) do
+                        if stack.recordId == 'gold_001' then
+                            local count = math.min(cost, stack.count)
+                            stack:remove(count)
+                            cost = cost - count
+                            if cost == 0 then break end
+                        end
+                    end
+                    result.ok = cost == 0
+                end
+            else
+                local item = data.item
+                if item and item:isValid() and item.count > 0 and item.parentContainer == player then
+                    local units, fuelKind = fuelValue(item, true)
+                    if units and units > 0 then
+                        item:remove(1)
+                        result.ok, result.units, result.fuelKind = true, units, fuelKind
+                    end
+                end
+            end
+            player:sendEvent('Spidertron_PowerResult', result)
+        end,
     },
 }

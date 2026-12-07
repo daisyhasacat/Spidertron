@@ -159,6 +159,51 @@ local function controlsBlock(controls, width)
 end
 
 ---------------------------------------------------------------------------
+-- Power gauge
+---------------------------------------------------------------------------
+
+-- A horizontal fill bar: a dim track with a coloured fill drawn over it. Both are the border
+-- texture tinted to a flat colour (no extra texture dependency), the fill clipped to `fraction`.
+local function bar(fraction, width, color)
+    local h = px(11)
+    local fillW = math.max(0, math.min(width, math.floor(width * (fraction or 0) + 0.5)))
+    local track = { type = ui.TYPE.Image,
+        props = { resource = LINE_TEXTURE, tileH = true, size = v2(width, h), color = COLOR_DIM, alpha = 0.3 } }
+    local fill = { type = ui.TYPE.Image,
+        props = { resource = LINE_TEXTURE, tileH = true, size = v2(fillW, h), color = color, position = v2(0, 0) } }
+    return { type = ui.TYPE.Container, props = { size = v2(width, h) }, content = ui.content { track, fill } }
+end
+
+local function powerColor(frac)
+    if frac > 0.5 then return COLOR_GOOD elseif frac > 0.2 then return COLOR_GOLD else return COLOR_BAD end
+end
+
+local function powerSection(pw, width)
+    if not pw then return nil end
+    local frac = pw.fraction or 0
+    local col = powerColor(frac)
+    local labelW = math.floor(width * 0.38)
+    local header = flex(true, {
+        textBox('POWER', 11, COLOR_DIM, labelW, px(14)),
+        textBox(('%d%%   %d/%d'):format(math.floor(frac * 100 + 0.5), pw.charge or 0, pw.capacity or 0),
+            11, col, width - labelW, px(14), ui.ALIGNMENT.End),
+    })
+    -- Net power flow this frame: generating (+), draining (- with the biggest culprit), or idle.
+    local rate = pw.rate or 0
+    local rateStr, rateCol
+    if rate >= 0.5 then
+        rateStr, rateCol = ('+%d/s  charging'):format(math.floor(rate + 0.5)), COLOR_GOOD
+    elseif rate <= -0.5 then
+        rateStr, rateCol = ('%d/s%s'):format(math.ceil(rate - 0.5), pw.source and ('  ' .. pw.source) or ''), COLOR_BAD
+    else
+        rateStr, rateCol = 'steady', COLOR_DIM
+    end
+    return flex(false, {
+        header, gap(0, px(3)), bar(frac, width, col), gap(0, px(2)), text(rateStr, 10, rateCol),
+    }, { arrange = ui.ALIGNMENT.Start })
+end
+
+---------------------------------------------------------------------------
 -- Assembly
 ---------------------------------------------------------------------------
 
@@ -167,6 +212,11 @@ local function fingerprint(state)
     for _, s in ipairs(state.stats or {}) do parts[#parts + 1] = (s.label or '') .. '=' .. (s.value or '') end
     for _, t in ipairs(state.toggles or {}) do parts[#parts + 1] = (t.label or '') .. (t.on and '1' or '0') end
     parts[#parts + 1] = (state.controls and #state.controls or 0) .. ''
+    if state.power then
+        -- quantise so the bar/readout refresh in steps rather than every frame
+        parts[#parts + 1] = ('P%d%d'):format(math.floor((state.power.fraction or 0) * 100 + 0.5),
+            (state.power.rate or 0) >= 0.5 and 1 or (state.power.rate or 0) <= -0.5 and 2 or 0)
+    end
     return table.concat(parts, '|')
 end
 
@@ -179,6 +229,9 @@ local function layout(state)
 
     local toggles = toggleRow(state.toggles)
     if toggles then rows[#rows + 1] = toggles end
+
+    local pwr = powerSection(state.power, width)
+    if pwr then rows[#rows + 1] = gap(0, px(8)); rows[#rows + 1] = pwr end
 
     local controls = controlsBlock(state.controls, width)
     if controls then

@@ -58,21 +58,54 @@ do
             { k = 'CAMERA_DISTANCE', name = 'Camera distance', min = 250, max = 1800, int = true },
             { k = 'HUD_SCALE', name = 'Cockpit HUD size', min = 0.6, max = 2 },
         } },
+        { key = 'SettingsPlayerSpidertronWeapons', order = 4, name = 'Weapons', settings = {
+            -- `sub` nests the value under C.WEAPON rather than C directly.
+            { k = 'SPEED', sub = 'WEAPON', name = 'Missile speed', min = 400, max = 3000, int = true },
+        } },
+        -- Every power knob lives here (nested under C.POWER). `bool` -> checkbox, `text` -> text
+        -- field (the recharge key), otherwise a number slider.
+        { key = 'SettingsPlayerSpidertronPower', order = 5, name = 'Power', settings = {
+            { k = 'ENABLED', sub = 'POWER', name = 'Power system enabled', bool = true },
+            { k = 'CAPACITY', sub = 'POWER', name = 'Battery capacity', min = 200, max = 5000, int = true },
+            { k = 'START_FULL', sub = 'POWER', name = 'Start with a full battery', bool = true },
+            { k = 'PASSIVE_REGEN', sub = 'POWER', name = 'Passive generation (/s)', min = 0, max = 60, int = true },
+            { k = 'LOW_FRACTION', sub = 'POWER', name = 'Limp-mode threshold (fraction)', min = 0, max = 0.5 },
+            { k = 'LOW_SPEED_FACTOR', sub = 'POWER', name = 'Limp-mode top speed (fraction)', min = 0.02, max = 1 },
+            { k = 'DRAIN_MOVE', sub = 'POWER', name = 'Drive drain (per unit travelled)', min = 0, max = 0.2 },
+            { k = 'DRAIN_JUMP', sub = 'POWER', name = 'Jump drain (each)', min = 0, max = 400, int = true },
+            { k = 'DRAIN_THRUSTER', sub = 'POWER', name = 'Thruster drain (/s)', min = 0, max = 400, int = true },
+            { k = 'DRAIN_ROCKET', sub = 'POWER', name = 'Missile drain (each)', min = 0, max = 300, int = true },
+            { k = 'MAGICKA_RATE', sub = 'POWER', name = 'Magicka recharge (/s)', min = 10, max = 400, int = true },
+            { k = 'MAGICKA_COST', sub = 'POWER', name = 'Magicka per power unit', min = 0.1, max = 5 },
+            { k = 'SOULGEM_FACTOR', sub = 'POWER', name = 'Soul gem power factor', min = 0, max = 20 },
+            { k = 'SOULGEM_DEFAULT', sub = 'POWER', name = 'Assumed soul value', min = 10, max = 600, int = true },
+            { k = 'RECHARGE_KEY', sub = 'POWER', name = 'Recharge key', text = true },
+        } },
     }
+
+    -- Reads / writes a (possibly nested) config value a setting points at.
+    local function cfgGet(s) return s.sub and C[s.sub][s.k] or C[s.k] end
+    local function cfgSet(s, v) if s.sub then C[s.sub][s.k] = v else C[s.k] = v end end
 
     I.Settings.registerPage {
         key = 'Spidertron', l10n = 'Spidertron',
-        name = 'Spidertron', description = 'Tune the walker: driving, climbing and camera.',
+        name = 'Spidertron', description = 'Tune the walker: driving, climbing, camera, weapons and power.',
     }
 
     local sections = {}
     for _, g in ipairs(GROUPS) do
         local list = {}
         for _, s in ipairs(g.settings) do
-            list[#list + 1] = {
-                key = s.k, name = s.name, default = C[s.k], renderer = 'number',
-                argument = { min = s.min, max = s.max, integer = s.int or false },
-            }
+            local item = { key = s.k, name = s.name, default = cfgGet(s) }
+            if s.bool then
+                item.renderer = 'checkbox'
+            elseif s.text then
+                item.renderer = 'textLine'
+            else
+                item.renderer = 'number'
+                item.argument = { min = s.min, max = s.max, integer = s.int or false }
+            end
+            list[#list + 1] = item
         end
         I.Settings.registerGroup {
             key = g.key, page = 'Spidertron', l10n = 'Spidertron',
@@ -85,7 +118,7 @@ do
         for _, grp in ipairs(sections) do
             for _, s in ipairs(grp.list) do
                 local v = grp.section:get(s.k)
-                if v ~= nil then C[s.k] = v end
+                if v ~= nil then cfgSet(s, v) end
             end
         end
     end
@@ -311,7 +344,7 @@ local function tryMeasure()
     local joint = measure(S.parts[hipJointIndex(1)])
     if not joint then return false end
     local cabin = {}
-    local cabinThickness, cabinRoofHeight
+    local cabinThickness, cabinRoofHeight, launcherBottom
     for i, item in ipairs(C.CABIN) do
         if item.kind == 'post' and item.model then
             local mm = measure(S.parts[cabinIndex(i)])
@@ -323,6 +356,7 @@ local function tryMeasure()
             local scale = item.scale or 1
             if item.fitWidth then scale = item.fitWidth / (2 * math.max(mm.half.x, mm.half.y)) end
             cabin[i] = { center = mm.center * scale, bottom = (mm.center.z - mm.half.z) * scale, scale = scale }
+            if item.kind == 'launcher' then launcherBottom = (mm.center.z - mm.half.z) * scale end
             if item.deck then cabinThickness = 2 * mm.half.z * scale end
             if item.roof then cabinRoofHeight = item.pos[3] + 2 * mm.half.z * scale end
             print(('[Spidertron] cabin %d (%s) half=%s scale=%.3f'):format(i, item.kind, tostring(mm.half), scale))
@@ -347,6 +381,7 @@ local function tryMeasure()
         cabin = cabin,
         cabinThickness = cabinThickness,
         cabinRoofHeight = cabinRoofHeight,
+        launcherBottom = launcherBottom,
     }
     print(('[Spidertron] measured body half=%s scale=%.3f | segment half=%s len=%.1f | foot half=%s scale=%.3f')
         :format(tostring(body.half), bodyScale, tostring(seg.half), S.metrics.segment.length, tostring(foot.half),
@@ -389,13 +424,30 @@ local function cargoGroundAt(center, fwd, right, top, bottom)
 end
 
 
--- Weapons (guided magic bolts above the chassis)
+-- Power core (battery, drains, recharge). init() starts it full for a new game; onLoad restores
+-- a saved charge over the top.
+local power = require('scripts.spidertron.power')
+local menu = require('scripts.spidertron.menu')
 local weapons = require('scripts.spidertron.weapons')
+power.init()
+menu.init {
+    gold = function() return types.Actor.inventory(self):countOf('gold_001') end,
+    getSpeedLimit = function() return S.speedLimit or 1 end,
+    setSpeedLimit = function(value) S.speedLimit = clamp(value, C.SPEED_LIMIT_MIN, 1) end,
+    turretOn = function() return weapons.auto end,
+    toggleTurret = function() weapons.toggleAuto() end,
+}
+
+-- Weapons (guided magic bolts above the chassis)
 weapons.init({
     isPart = function(o) return rigPartIndex(o) ~= nil end,
     muzzle = function()
         if not rig or not S.metrics then return nil end
-        return rig.pos + rig.tiltN * (S.metrics.bodyTop + C.WEAPON.MUZZLE_HEIGHT)
+        local m = S.metrics
+        local launcher = C.CABIN[C.LAUNCHER_SLOT]
+        local lip = m.cabinRoofHeight - m.launcherBottom + C.WEAPON.SHAFT_LIP_Z * launcher.scale
+        local tail = C.WEAPON.BOLT_TAIL_LENGTH * C.WEAPON.BOLT_SCALE * C.WEAPON.LAUNCH_MODEL_SCALE
+        return rig.pos + UP * (cabinFloorOffset() + lip + tail - 0.5)
     end,
     bodyPos = function() return rig and rig.pos end,
 })
@@ -740,6 +792,11 @@ local function buildPose(dt, thrusting)
                 + rig.tiltRot * (right * (item.side * C.CABIN_LIFT_FRAME_X) + UP * m.bodyBottom)
             local deckPivot = cabinFloor + right * (item.side * C.CABIN_LIFT_DECK_X)
             pose[cabinIndex(i)] = segmentPose(chassisPivot, deckPivot, fwd, m.cabin[i].seg)
+        elseif item.kind == 'launcher' then
+            pose[cabinIndex(i)] = {
+                pos = cabinFloor + UP * (m.cabinRoofHeight - m.launcherBottom),
+                rot = levelRot, scale = item.scale,
+            }
         elseif item.kind == 'cargo' then
             if not S.cargoDetached then
                 -- The model's doorway faces local +Y. Mount it toward the walker's rear.
@@ -1172,9 +1229,13 @@ local function airMotion(dt, bodyXY, fwd, right, thrusting)
     if thrusting then vz = math.min(vz, C.THRUSTER_MAX_RISE) end
     local z = rig.pos.z + (rig.vz + vz) * 0.5 * dt
     if z > rig.pos.z then
-        local top = cabinFloorOffset() + S.metrics.cabinRoofHeight
+        local m = S.metrics
+        local top = cabinFloorOffset() + m.cabinRoofHeight
         local roof = v3(bodyXY.x, bodyXY.y, rig.pos.z + top)
         local endDelta = UP * (z - rig.pos.z + 4)
+        local shaftHeight = C.WEAPON.SHAFT_LIP_Z * C.CABIN[C.LAUNCHER_SLOT].scale - m.launcherBottom
+        local shaft = roof + UP * shaftHeight
+        if rayBlocked(shaft, shaft + endDelta) then return rig.pos.z, 0 end
         for _, offset in ipairs({ right * 0, right * 135, -right * 135, fwd * 95, -fwd * 115 }) do
             local from = roof + offset
             if rayBlocked(from, from + endDelta) then return rig.pos.z, 0 end
@@ -1199,6 +1260,47 @@ local function cargoDockSteer(order, bodyXY)
     return clamp(speed / (C.DRIVE_SPEED * profile.speed), 0, 1), clamp(angle / math.rad(28), -1, 1), false
 end
 
+-- Thin tall obstacles (tree trunks, silt strider legs) are too narrow for the head-on probe
+-- to catch before the wide cabin clips them, and stopping dead at them looks bad. Cast
+-- cabin-height whiskers down both sides of the body's path (offset by ~the body half-width):
+-- if one side is blocked and the other is clearer, return a bias to veer toward the opening
+-- (+1 = steer right, -1 = steer left). A wall square-on blocks both flanks equally, so the bias
+-- cancels out and the existing stop logic takes over instead.
+local function avoidanceBias(dir)
+    if not C.AVOID_ENABLED or not rig then return 0 end
+    local m = S.metrics
+    local r = v3(dir.y, -dir.x, 0) -- rightward of travel, flat
+    local reach = C.AVOID_REACH
+    local roofZ = cabinFloorOffset() + m.cabinRoofHeight
+    local cabinBottom = math.min(m.bodyBottom, loadBottomOffset())
+    local heights = { cabinBottom + 8, (cabinBottom + roofZ) * 0.5, roofZ - 10 }
+    local function nearest(origin)
+        local best
+        for _, dz in ipairs(heights) do
+            local from = v3(origin.x, origin.y, rig.pos.z + dz)
+            local hit = nearby.castRay(from, from + dir * reach, { collisionType = PROBE_TYPES })
+            if hit.hit and not rigPartIndex(hit.hitObject) then
+                local d = (hit.hitPos - from):length()
+                if not best or d < best then best = d end
+            end
+        end
+        return best
+    end
+    local half = C.AVOID_WIDTH
+    local dL = nearest(rig.pos - r * half)
+    local dR = nearest(rig.pos + r * half)
+    local dC = nearest(rig.pos)
+    if not (dL or dR or dC) then return 0 end
+    local function near(d) return d and (1 - math.min(d, reach) / reach) or 0 end
+    local bias = near(dL) - near(dR) -- left closer => positive => steer right, away from it
+    if math.abs(bias) < 0.05 and dC then
+        -- obstacle dead ahead with both flanks open: slide toward the roomier side
+        local roomL, roomR = dL or reach, dR or reach
+        bias = (roomR >= roomL and 1 or -1) * near(dC)
+    end
+    return clamp(bias, -1, 1)
+end
+
 -- Spider camera state (orbit yaw/pitch/zoom), declared here so the steering code can read
 -- the camera's facing for camera-relative driving.
 local cam = { relYaw = 0, pitch = math.rad(C.CAMERA_PITCH), dist = C.CAMERA_DISTANCE, idle = 0 }
@@ -1219,12 +1321,12 @@ local function simulate(dt)
     local driving = S.mode == 'ride' or autonomous
     local throttle, turn, run, boostHeld = 0, 0, false, false
     S.camMove = nil -- camera-relative travel direction for this frame (set below when steering)
-    if S.mode == 'ride' and not S.stopped and not S.cargoOrder and S.cabinRaised then
+    if S.mode == 'ride' and not menu.isOpen() and not S.stopped and not S.cargoOrder and S.cabinRaised then
         if not I.UI.getMode() then
             throttle = input.getRangeActionValue('MoveForward') - input.getRangeActionValue('MoveBackward')
             turn = input.getRangeActionValue('MoveRight') - input.getRangeActionValue('MoveLeft')
             run = input.getBooleanActionValue('Run')
-            boostHeld = input.isKeyPressed(input.KEY[C.THRUSTER_KEY])
+            boostHeld = power.thrustersUnlocked() and input.isKeyPressed(input.KEY[C.THRUSTER_KEY])
             local firing = input.isActionPressed(input.ACTION.Use)
             if firing and not S.fireHeld then weapons.fireManual() end
             S.fireHeld = firing
@@ -1234,7 +1336,7 @@ local function simulate(dt)
         end
         if S.testInput then
             throttle, turn, run = S.testInput.throttle or 0, S.testInput.turn or 0, S.testInput.run or false
-            boostHeld = S.testInput.thrust == true or boostHeld
+            boostHeld = power.thrustersUnlocked() and (S.testInput.thrust == true or boostHeld)
         end
         -- Camera-relative steering: the camera's forward is the walker's front, so it crab-walks
         -- in whatever direction the camera faces (and strafes with A/D) WITHOUT yawing the body.
@@ -1254,7 +1356,7 @@ local function simulate(dt)
             end
         end
     end
-    if S.stopped or S.cargoOrder or not S.cabinRaised then S.jumpRequested = false end
+    if menu.isOpen() or S.stopped or S.cargoOrder or not S.cabinRaised then S.jumpRequested = false end
     local wantsTravel = autonomous or throttle ~= 0 or turn ~= 0 or S.jumpRequested or boostHeld
     local ready = cabinAccess(dt, wantsTravel)
     local cabinBottom = math.min(m.bodyBottom, loadBottomOffset())
@@ -1268,8 +1370,21 @@ local function simulate(dt)
         elseif docking then
             throttle, turn, run = cargoDockSteer(S.cargoOrder, oldXY)
         end
-        if ready and (S.jumpRequested or boostHeld) and not S.jump then
+        -- Autopilot: leap off a steep drop ahead so it can ride the thrusters down instead of
+        -- tumbling off or stalling at the edge. Only a real drop (bigger than a climbable step)
+        -- counts, so downhill slopes and stairs are still just walked.
+        if ready and not S.jump and throttle > 0.2 and (S.mode == 'follow' or S.mode == 'goto') then
+            local f0 = headingVectors(rig.heading)
+            local ahead = rig.pos + f0 * C.AUTO_DROP_LOOKAHEAD
+            local top, bottom = rig.pos.z + 50, rig.pos.z - C.AUTO_DROP_PROBE
+            local gHere = groundAt(rig.pos, top, bottom)
+            local gAhead = groundAt(ahead, top, bottom)
+            local ref = gHere or (rig.pos.z + m.bodyBottom)
+            if not gAhead or ref - gAhead > C.AUTO_DROP_MIN then S.jumpRequested = true end
+        end
+        if ready and (S.jumpRequested or boostHeld) and not S.jump and power.canAfford(C.POWER.DRAIN_JUMP) then
             S.jump = { phase = 'crouch', t = 0 } -- wind up, then launch
+            power.draw(C.POWER.DRAIN_JUMP, 'Jump')
             sound(BODY, 'servo', 1, 0.8)
         end
         if ready then S.jumpRequested = false end
@@ -1295,11 +1410,31 @@ local function simulate(dt)
             S.camDriveDir = nil
         end
         local driveDir = S.camMove or (S.camSteer and S.camDriveDir) or f
-        local wantSpeed = throttle * C.DRIVE_SPEED * profile.speed * boost * (throttle < 0 and C.REVERSE_FACTOR or 1)
+        -- Best-effort swerve around thin obstacles the cabin would clip (trees, strider legs).
+        -- Only while driving forward on the ground; a wall square-on still cancels to no steer.
+        if (autonomous or throttle > 0.05) and (S.driveSpeed or 0) > C.AVOID_MIN_SPEED
+            and not (S.jump and S.jump.phase == 'air') then
+            local bias = avoidanceBias(driveDir)
+            if bias ~= 0 then
+                local a = math.atan2(driveDir.x, driveDir.y) + bias * math.rad(C.AVOID_TURN) * dt
+                driveDir = headingVectors(a)
+                if not S.camSteer then rig.heading, wantHeading = a, a end
+            end
+        end
+        local wantSpeed = throttle * C.DRIVE_SPEED * profile.speed * boost * (S.mode == 'ride' and not autonomous and (S.speedLimit or 1) or 1) * (throttle < 0 and C.REVERSE_FACTOR or 1)
+        -- Low / dead battery: limp mode. Rather than seizing, the legs can only crawl -- cap the
+        -- top speed to a small fraction of the base drive speed so you can always reach a recharge
+        -- (airborne motion keeps coasting on the jump velocity until it lands).
+        if power.enabled() and power.fraction() < C.POWER.LOW_FRACTION
+            and not (S.jump and S.jump.phase == 'air') then
+            local cap = C.DRIVE_SPEED * C.POWER.LOW_SPEED_FACTOR
+            wantSpeed = clamp(wantSpeed, -cap, cap)
+        end
         S.driveSpeed = S.driveSpeed + clamp(wantSpeed - S.driveSpeed, -C.DRIVE_ACCEL * dt, C.DRIVE_ACCEL * dt)
         -- In the air the body keeps its take-off velocity (ballistic), whatever the keys say.
         local flying = S.jump and S.jump.phase == 'air' and S.jump.vel
-        if flying and boostHeld then
+        -- Thruster steering: manual boost, or autopilot steering its descent toward the target.
+        if flying and (boostHeld or autonomous) then
             flying = lerp(flying, driveDir * S.driveSpeed, 1 - math.exp(-C.THRUSTER_STEER_RATE * dt))
             S.jump.vel = flying
         end
@@ -1307,6 +1442,9 @@ local function simulate(dt)
             S.driveSpeed = S.driveSpeed * (1 - clamp(dt * C.STRAIN_BRAKE, 0, 1))
         end
         local move = flying and (S.jump.vel * dt) or driveDir * (S.driveSpeed * dt)
+        -- Ground travel draws on the battery (per distance walked); airborne motion is free, as
+        -- the thruster burn itself is charged separately.
+        if not flying then power.draw(flat(move):length() * C.POWER.DRAIN_MOVE, 'Drive') end
         if move:length() > 0.01 then
             -- Probe ahead of the chassis and the hanging deck.
             -- A wall whose top is within C.CLIMB_HEIGHT of the feet is climbed: the body rises
@@ -1454,7 +1592,15 @@ local function simulate(dt)
         jump = S.jump
     end
     local airborne = jump ~= nil and jump.phase == 'air'
-    local thrusting = airborne and boostHeld
+    -- Autopilot fires the thrusters to cap its fall speed while descending (a parachute), so it
+    -- rides steep drops down under control instead of slamming into the ground.
+    local autoThrust = power.thrustersUnlocked() and autonomous and airborne and (rig.vz or 0) < -C.AUTO_DESCENT_SPEED
+    local thrusting = airborne and (boostHeld or autoThrust)
+    -- Thrusters burn power; they cut out when the core is flat.
+    if thrusting then
+        if power.empty() then thrusting = false
+        else power.draw(C.POWER.DRAIN_THRUSTER * dt, 'Thrusters') end
+    end
     local airZ, airVZ
     local leftContact, rightContact = false, false
     if airborne then airZ, airVZ = airMotion(dt, newXY, fwd, right, thrusting) end
@@ -1885,7 +2031,7 @@ local function stopCamera()
 end
 
 local function cameraInputActive()
-    return not core.isWorldPaused() and not I.UI.getMode()
+    return not menu.isOpen() and not core.isWorldPaused() and not I.UI.getMode()
 end
 
 local function updateCamera(dt)
@@ -2021,11 +2167,14 @@ standingOnSpider = function()
 end
 
 -- Carries a non-driving rider standing on the deck while the spider moves on its own
--- (following, settling, or an ordered move). When movement starts we lock the rider's spot
--- in the body's local frame (right/forward/up); from then on we hold them rigidly at that
--- spot every frame until the body stops, rather than re-testing the ground each frame -- so
--- the gait's bobbing and tilting can't shake them loose. A short grace keeps the lock through
--- brief pauses between steps, then releases so they can walk freely once it has parked.
+-- (following, settling, or an ordered move). Aetherian Airships style, but the rider's spot on
+-- the deck is tracked in the body's own frame and advanced by the player's *movement input*,
+-- not by their world position. That matters: the rider is repositioned through the MWScript
+-- SetPos bridge, which lags a frame, and at high travel speed reading the lagged world position
+-- back each frame turned that lag into accumulating backward drift -- the deck slid out from
+-- under the rider and dropped them off the back. Driving the spot from input is immune to the
+-- lag, and we clamp it to the deck so you can walk around freely but can't be slid off the edge.
+-- A short grace bridges the still frames between steps so the carry doesn't flicker on and off.
 carryRider = function(dt, ppos, oldBodyPos, oldCabinFloor, headingDelta)
     if not rig then return nil end
     local moving = flat(rig.pos - oldBodyPos):length() > 0.01
@@ -2038,11 +2187,16 @@ carryRider = function(dt, ppos, oldBodyPos, oldCabinFloor, headingDelta)
             if not index then return nil end
             local part = C.CABIN[index - cabinIndex(1) + 1]
             if part and (part.kind == 'steps' or part.kind == 'ladder') then return nil end
-            local onCabin = part and part.stable
-            local f0, r0 = headingVectors(rig.heading - headingDelta)
-            local d = ppos - oldBodyPos
-            S.carryLock = { x = d:dot(r0), y = d:dot(f0), z = d.z - (onCabin and oldCabinFloor or 0),
-                h = rig.heading - headingDelta, onCabin = onCabin }
+            local onCabin = part and part.stable or false
+            -- Record where they stand now, as an offset in the body's own (right, forward, up)
+            -- frame -- this is what we carry, and the only time we read their world position.
+            local f0, r0 = headingVectors(rig.heading)
+            local d = ppos - rig.pos
+            S.carryLock = {
+                onCabin = onCabin,
+                x = d:dot(r0), y = d:dot(f0),
+                z = d.z - (onCabin and cabinFloorOffset() or 0),
+            }
         end
         S.carryGrace = C.CARRY_GRACE
     elseif S.carryLock and (S.carryGrace or 0) > 0 then
@@ -2052,12 +2206,23 @@ carryRider = function(dt, ppos, oldBodyPos, oldCabinFloor, headingDelta)
         return nil
     end
     local L = S.carryLock
+    -- Advance the deck spot by the player's own walk input (lag-immune). movement/sideMovement
+    -- are relative to where the player faces; project that walk onto the deck's axes.
+    local mv = self.controls.movement or 0
+    local sv = self.controls.sideMovement or 0
+    if mv ~= 0 or sv ~= 0 then
+        local pf, pr = headingVectors(playerHeading())
+        local walk = pf * mv + pr * sv
+        if walk:length() > 1 then walk = walk:normalize() end
+        local step = (self.controls.run and C.DECK_RUN_SPEED or C.DECK_WALK_SPEED) * dt
+        local f, r = headingVectors(rig.heading)
+        L.x = clamp(L.x + walk:dot(r) * step, -C.DECK_HALF, C.DECK_HALF)
+        L.y = clamp(L.y + walk:dot(f) * step, -C.DECK_HALF, C.DECK_HALF)
+    end
     local f, r = headingVectors(rig.heading)
     local z = L.z + (L.onCabin and cabinFloorOffset() or 0)
     local target = rig.pos + r * L.x + f * L.y + UP * z
-    local yawDelta = angleDiff(rig.heading, L.h)
-    L.h = rig.heading
-    return { pos = target, yawDelta = yawDelta }
+    return { pos = target, yawDelta = headingDelta }
 end
 
 local function mount()
@@ -2122,6 +2287,70 @@ end
 -- Handlers
 ---------------------------------------------------------------------------
 
+-- Automated travel test (see scripts/spidertron_test/travel.lua). A deferred goto order,
+-- applied once the walker has spawned and measured, plus a once-a-second progress line to the
+-- log so the run can be judged without watching the game.
+-- The walker can only travel where the world is loaded, and OpenMW only loads cells around the
+-- PLAYER. So an unattended goto drives the walker off the active grid, where it loses the ground
+-- and sinks through unloaded space. To actually travel, the player has to ride along -- then the
+-- grid moves with them. This test mounts the player and auto-drives (tank steering) toward the
+-- goal, exactly as if you were holding W and steering, until it arrives or the run ends.
+local function applyTestTravel()
+    local p = S.testTravelPending
+    if not p or not rig or not S.metrics then return end
+    if S.cargoOrder or S.mode == 'mounting' or S.mode == 'dismounting' then return end
+    S.testTravelPending = nil
+    if S.mode ~= 'ride' then mount() end
+    if S.mode ~= 'ride' then
+        -- Not close enough to board yet; retry next frame.
+        S.testTravelPending = p
+        return
+    end
+    S.camSteer = false -- tank steering so the auto-turn rotates the body toward the goal
+    S.stopped, S.cabinRaised = false, true
+    S.testTravel = { t0 = core.getRealTime(), last = 0, goal = v3(p.x, p.y, p.z or 500) }
+    print(('[SpidertronTravel] START (riding) from (%.0f,%.0f,%.0f) -> (%.0f,%.0f,%.0f)'):format(
+        rig.pos.x, rig.pos.y, rig.pos.z, p.x, p.y, p.z or 500))
+end
+
+-- Auto-drive toward the goal while riding: feed throttle/turn/run through the test-input hook
+-- the same way the keyboard would, so steering, climbing, avoidance and the carry all behave
+-- exactly as in a real drive. Runs before simulate() so the input lands this frame.
+local function steerTestTravel()
+    local tt = S.testTravel
+    if not tt or not rig or S.mode ~= 'ride' then return end
+    local to = flat(tt.goal - rig.pos)
+    local dist = to:length()
+    if dist < C.GOTO_ARRIVE then
+        S.testInput = nil
+        return -- arrival is reported and cleared by logTestTravel
+    end
+    local face = angleDiff(math.atan2(to.x, to.y), rig.heading)
+    local turn = clamp(face / math.rad(25), -1, 1)
+    local throttle = math.abs(face) > math.rad(70) and 0 or 1 -- turn in place when facing away
+    S.testInput = { throttle = throttle, turn = turn, run = true }
+end
+
+local function logTestTravel()
+    local tt = S.testTravel
+    if not tt or not rig then return end
+    local now = core.getRealTime()
+    if now - (tt.last or 0) < 1.0 then return end
+    local dt = now - (tt.last or tt.t0)
+    tt.last = now
+    local dist = flat(tt.goal - rig.pos):length()
+    -- Moved-this-second, to tell real travel from spinning/stuck.
+    local moved = tt.lastPos and flat(rig.pos - tt.lastPos):length() or 0
+    tt.lastPos = rig.pos
+    print(('[SpidertronTravel] t=%3.0fs pos=(%.0f,%.0f,%.0f) dist=%.0f moved/s=%.0f speed=%.0f jump=%s'):format(
+        now - tt.t0, rig.pos.x, rig.pos.y, rig.pos.z, dist, moved / math.max(dt, 0.001),
+        S.driveSpeed or 0, tostring(S.jump ~= nil)))
+    if dist < C.GOTO_ARRIVE then
+        print(('[SpidertronTravel] ARRIVED after %ds'):format(math.floor(now - tt.t0)))
+        S.testInput, S.testTravel = nil, nil
+    end
+end
+
 local function onUpdate(dt)
     if dt <= 0 then return end
     if not S.parts then
@@ -2169,7 +2398,17 @@ local function onUpdate(dt)
         requestSpawn(true)
         return
     end
+    applyTestTravel()
+    steerTestTravel()
+    power.tick(dt) -- passive regen + start-of-frame snapshot, before simulate spends power
     simulate(dt)
+    -- Recharge: hold the key while riding to channel your magicka into the core.
+    if S.mode == 'ride' and not menu.isOpen() and not I.UI.getMode()
+        and input.isKeyPressed(input.KEY[C.POWER.RECHARGE_KEY]) then
+        power.refuelMagicka(dt)
+    end
+    power.settle(dt)
+    logTestTravel()
     if S.cargoOrder then updateCargoOrder(dt) end
     if S.burrow and S.burrow.done then
         local after = finishBurrow()
@@ -2183,7 +2422,7 @@ end
 
 -- Jump is a trigger (not an action) in the input API; only used while riding.
 input.registerTriggerHandler('Jump', async:callback(function()
-    if S.mode == 'ride' and S.cabinRaised and not S.stopped and not S.cargoOrder and not I.UI.getMode() then S.jumpRequested = true end
+    if S.mode == 'ride' and not menu.isOpen() and S.cabinRaised and not S.stopped and not S.cargoOrder and not I.UI.getMode() then S.jumpRequested = true end
 end))
 
 local function setFollow(on)
@@ -2223,6 +2462,9 @@ local function orderGoto()
     S.gotoTarget, S.gotoNav, S.follow = spot, nil, nil
     S.driveSpeed, S.turnRate = 0, 0
     S.mode, S.crouch = 'goto', false
+    -- Release the brake and stand the cabin up so it can actually set off.
+    S.stopped = false
+    S.cabinRaised = true
     ui.showMessage('Spidertron: travelling to the marked spot')
 end
 
@@ -2414,11 +2656,12 @@ local CONTROL_HINTS = {
     { 'C', 'Steer mode' }, { 'WASD', 'Drive' },
     { 'Space', 'Jump' }, { 'E', 'Thrust' },
     { 'I', 'Fire' }, { 'X', 'Dismount' },
-    { 'O', 'Controls' },
+    { 'R', 'Recharge' }, { 'O', 'Controls' },
+    { C.MENU_KEY, 'Manage' },
 }
 
 local function updateControlsHud()
-    if S.mode ~= 'ride' or I.UI.getMode() then
+    if S.mode ~= 'ride' or menu.isOpen() or I.UI.getMode() then
         hud.destroy()
         return
     end
@@ -2448,6 +2691,13 @@ local function updateControlsHud()
             { label = 'Steer', key = 'C', on = S.camSteer == true },
             { label = 'Follow', key = 'L', on = S.follow ~= nil },
         },
+        power = power.enabled() and {
+            fraction = power.fraction(),
+            charge = math.floor(power.charge or 0),
+            capacity = math.floor(power.capacity or 0),
+            rate = power.rate or 0,
+            source = power.source,
+        } or nil,
         -- O folds the key list away; the readout tiles and toggles stay.
         controls = (not S.hideControls) and CONTROL_HINTS or nil,
     }
@@ -2479,7 +2729,19 @@ local function remoteCommand(key)
 end
 
 local function onKeyPress(key)
+    if menu.isOpen() then
+        if key.code == input.KEY[C.MENU_KEY] or key.code == input.KEY.Escape then
+            menu.setOpen(false)
+        elseif not I.UI.getMode() and not core.isWorldPaused() then
+            menu.handleKey(key.code)
+        end
+        return
+    end
     if I.UI.getMode() or core.isWorldPaused() then return end
+    if S.mode == 'ride' and key.code == input.KEY[C.MENU_KEY] then
+        menu.setOpen(true)
+        return
+    end
     if S.mode == 'ride' then
         -- Riding: we suspend the player's own controls ourselves, so these aren't gated on them.
         if key.code == input.KEY.X then dismount()
@@ -2540,6 +2802,8 @@ return {
     engineHandlers = {
         onUpdate = onUpdate,
         onFrame = function(dt)
+            if S.mode ~= 'ride' or I.UI.getMode() then menu.setOpen(false) end
+            menu.render()
             updateControlsHud()
             -- Ask the global script to grant the Spidertron Remote once, then show its command
             -- hints whenever it is first worn (while on foot).
@@ -2589,10 +2853,13 @@ return {
             return { parts = S.parts, metrics = S.metrics, mode = mode, crouch = S.crouch,
                 cabinLift = S.cabinLift, cabinRaised = S.cabinRaised, cabinSteps = S.cabinSteps,
                 driveProfile = S.driveProfile, cargoDetached = S.cargoDetached, stopped = S.stopped,
-                parkedLadderZ = S.parkedLadderZ, cargoOrder = S.cargoOrder }
+                parkedLadderZ = S.parkedLadderZ, cargoOrder = S.cargoOrder, speedLimit = S.speedLimit, power = power.serialize() }
         end,
         onLoad = function(saved)
-            if not saved or not saved.parts then return end
+            if not saved then return end
+            S.speedLimit = clamp(saved.speedLimit or 1, C.SPEED_LIMIT_MIN, 1)
+            power.restore(saved.power) -- restore the battery even if the rig is rebuilt below
+            if not saved.parts then return end
             S.parts = saved.parts
             S.metrics = saved.metrics
             S.cargoDetached = saved.cargoDetached == true
@@ -2638,8 +2905,19 @@ return {
         Spidertron_Upgrade = cycleDriveProfile,
         Spidertron_ClimbCargoLadder = useCargoLadder,
         Spidertron_CabinContents = function(ids) S.contentsIds = ids end,
+        Spidertron_LegPipesReplaced = function(replaced)
+            if not S.parts then return end
+            for i, obj in pairs(replaced) do
+                S.partIds[S.parts[i].id] = nil
+                S.parts[i], S.partIds[obj.id] = obj, i
+            end
+        end,
         Spidertron_PodContents = function(ids) S.podContentsIds = ids end,
         Spidertron_CargoFound = cargoFound,
+        Spidertron_PowerResult = function(result)
+            local notice = power.finishTransaction(result)
+            if notice then menu.notice = notice end
+        end,
         -- Ashlander Architect sends this after replacing a preview with the placed object.
         permaObjectStore = function(obj)
             if rig and obj then core.sendGlobalEvent('Spidertron_CabinPlacement', obj) end
@@ -2654,6 +2932,13 @@ return {
         Spidertron_TestWalk = function(data) S.testWalk = data and data.movement and data or nil end,
         Spidertron_TestInput = function(data)
             S.testInput = data and (data.throttle ~= nil or data.thrust ~= nil) and data or nil
+        end,
+        -- Test hook: order an autopilot travel to a world point (data = { x, y, z }), applied
+        -- once the walker is ready; nil clears it. Logs progress once a second.
+        Spidertron_TestTravel = function(data)
+            if not data or data.x == nil then S.testTravel, S.testTravelPending = nil, nil; return end
+            S.testTravelPending = { x = data.x, y = data.y, z = data.z }
+            print('[SpidertronTravel] order received, waiting for the walker to be ready')
         end,
         -- Jump while riding (same as the Jump key).
         Spidertron_Jump = function()

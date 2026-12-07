@@ -8,7 +8,7 @@ local C = {}
 -- Dwemer brass assembly.
 C.MODELS = {
     body = 'meshes/spidertron/chassis_frame.nif', -- open-center chassis
-    segment = 'meshes/i/in_dwe_pipe00_exp.nif', -- thick Dwemer pipe: leg segments
+    segment = 'meshes/spidertron/leg_pipe_capped.nif', -- capped Dwemer leg pipe
     foot = 'meshes/f/dwrv_mechlfoot00.nif', -- centurion foot
     thruster = 'meshes/spidertron/leg_thruster.nif',
     joint = 'meshes/m/misc_dwrv_gear00.nif', -- small gear on every hip and knee
@@ -81,9 +81,11 @@ C.CABIN = {
     { kind = 'upgrade', stable = true, name = '', model = 'meshes/spidertron/cabin_upgrade_panel.nif', pos = { -107, 50, 0 }, yaw = -25, scale = 0.75 },
     { kind = 'cargo', stable = true, name = 'Spidertron Cargo Pod', model = 'meshes/spidertron/cargo_pod.nif', capacity = 1500 },
     { kind = 'ladder', stable = true, name = '', model = 'meshes/spidertron/cargo_ladder.nif', pos = { 0, 192, 0 } },
+    { kind = 'launcher', stable = true, name = '', model = 'meshes/x/ex_dwrv_observ00.nif', scale = 0.05 },
 }
 for i, item in ipairs(C.CABIN) do
     if item.deck then C.CABIN_DECK_SLOT = i end
+    if item.kind == 'launcher' then C.LAUNCHER_SLOT = i end
     if item.kind == 'cargo' then C.CARGO_SLOT = i end
     if item.kind == 'ladder' then C.CARGO_LADDER_SLOT = i end
 end
@@ -266,6 +268,32 @@ C.GOTO_ARRIVE = 400 -- its body stops this close to the marked spot
 C.GOTO_MAX_RANGE = 20000 -- how far out you can mark a destination
 C.GOTO_MAX_TRIES = 8 -- gives up (parks) after this many stuck recoveries
 
+-- Autopilot descents: while following or travelling, the walker leaps off a steep drop ahead
+-- and rides its thrusters down at a controlled speed instead of tumbling or getting stuck at
+-- the edge. (Thrusters are always available; they just auto-engage to cushion autopilot falls.)
+C.AUTO_DROP_LOOKAHEAD = 280 -- how far ahead it checks for an edge (units)
+C.AUTO_DROP_MIN = 350 -- a fall taller than this past the edge triggers a leap (> CLIMB_HEIGHT)
+C.AUTO_DROP_PROBE = 6000 -- how far down it looks for the ground past the edge
+C.AUTO_DESCENT_SPEED = 380 -- fall speed (units/s) the thrusters hold while descending on autopilot
+
+-- Obstacle avoidance: thin tall things (tree trunks, silt strider legs) slip past the head-on
+-- probe and clip the wide cabin, and simply stopping at them looks bad. So while driving forward
+-- we also cast cabin-height whiskers down both sides of the body's path and, when one side is
+-- blocked and the other is open, veer toward the opening -- a best-effort steer round rather
+-- than a dead stop. Head-on walls (both whiskers blocked) still fall through to the stop logic.
+C.AVOID_ENABLED = true
+C.AVOID_WIDTH = 300 -- lateral offset of the side whiskers (~body half-width); what must clear
+C.AVOID_REACH = 480 -- how far ahead the whiskers look for a thin obstacle (units)
+C.AVOID_TURN = 150 -- max steer the avoidance adds, degrees/s (on top of normal steering)
+C.AVOID_MIN_SPEED = 40 -- only steer once moving at least this fast (units/s)
+
+-- Walking around on the deck while the walker moves (passenger carry). Your spot on the deck is
+-- driven by your own movement input (not your world position), so the carry's one-frame lag
+-- can't drag you off the back when it outruns you, and you're kept within the deck edge.
+C.DECK_WALK_SPEED = 200 -- how fast you move around the deck (units/s)
+C.DECK_RUN_SPEED = 450 -- ...when holding Run
+C.DECK_HALF = 185 -- half-width of the walkable deck; you can't walk past this onto thin air
+
 -- Spidertron Remote: an equippable control ring (added to your inventory automatically). While
 -- it is worn you can command the walker on foot from any distance -- send it to the spot you
 -- look at, toggle follow, and fire at what you look at. Without it, those on-foot orders are
@@ -278,15 +306,19 @@ C.REMOTE_FIRE_KEY = 'I' -- fire a volley at what you're looking at (B is Ashland
 -- Carrying a rider who's standing (not driving) on the deck while it moves on its own.
 C.CARRY_GRACE = 0.4 -- holds the lock this long through pauses between steps before letting go
 
--- Weapons: guided magic bolts fired from above the chassis.
+-- Weapons: guided missiles fired from above the chassis. The missile mesh flies through the
+-- air, rotating to point along its path, until it reaches its target, where it bursts into a
+-- fireball (the fire effect's explosion VFX) and is removed.
 -- Riding: Use (left mouse) fires at the crosshair; B does the same, also on foot near the spider. G toggles the auto-turret, which fires
 -- at hostiles (anything that attacked you recently, or has its weapon drawn with high Fight).
 C.WEAPON = {
     AUTO_FIRE = true, -- turret on at start
     FIRE_KEY = 'I', -- fire at what you're looking at (B is Ashlander Architect build)
     REMOTE_RANGE = 2500, -- how close to the spider you must be to use it on foot
-    EFFECT = 'firedamage', -- magic effect whose bolt model, colours and sounds are used
-    MUZZLE_HEIGHT = 500, -- launch point above the chassis
+    EFFECT = 'firedamage', -- magic effect whose explosion VFX, colours and sounds are used
+    SHAFT_LIP_Z = 1411.5, -- observatory model coordinates
+    LAUNCH_MODEL_SCALE = 0.24,
+    BOLT_TAIL_LENGTH = 48,
     RANGE = 5000,
     DAMAGE = 18, -- health per bolt (before armor/difficulty)
     SPLASH_RADIUS = 320,
@@ -296,8 +328,6 @@ C.WEAPON = {
     TURRET_COOLDOWN = 2.5, -- seconds between auto-turret volleys (manual fire has no limit)
     LAUNCH_SPEED = 700, -- straight up out of the roof...
     LAUNCH_TIME = 0.3, -- ...for this long
-    LAUNCH_LEAN = 0.3, -- lean toward the target at launch
-    LAUNCH_SPREAD = 0.35, -- fan the volley sideways
     SPEED = 1400, -- cruise speed
     ACCEL = 2500,
     TURN_RATE = 220, -- degrees/s while cruising
@@ -313,7 +343,19 @@ C.WEAPON = {
     AIM_CONE = 12, -- degrees around the crosshair to pick up an actor (manual fire)
     AGGRO_MEMORY = 30, -- seconds an attacker stays a target
     HOSTILE_FIGHT = 80, -- Fight at or above this + weapon drawn = hostile
-    BOLT_SCALE = 3.5, -- size of the bolts in flight
+    FRIENDLY_FIRE = false, -- false: refuse to fire on NPCs that aren't fighting you (hostile
+                           -- creatures and aggressors are always fair game). true: no block.
+    -- The in-flight projectile: a custom missile mesh (not the effect's fireball bolt). It's
+    -- turned to point along its flight path each frame; if your model's nose doesn't point +Y,
+    -- correct it with the orientation offsets below (degrees).
+    BOLT_MODEL = 'meshes/spidertron/dwemer_seeker_bolt.nif',
+    BOLT_YAW_OFFSET = 0,
+    BOLT_PITCH_OFFSET = 0,
+    BOLT_ROLL_OFFSET = 0,
+    BOLT_SCALE = 1.0, -- size of the missile in flight (the custom mesh is full-size; tune to taste)
+    TRAIL_SCALE = 1.35,
+    TRAIL_SOUND = 'Sound/Fx/envrn/fire.wav',
+    TRAIL_VOLUME = 0.55,
     FX_SCALE = 2.5, -- size of the explosions
 }
 
@@ -333,6 +375,48 @@ C.SOUND = {
     clank = 'Sound/Fx/FabBossClank.wav', clankVolume = 0.8,
     lever = 'Sound/Fx/Lever1.wav', leverVolume = 0.8, -- climbing on / off
 }
+
+-- Power management. The walker runs off a Dwemer core: a battery that trickle-charges on its
+-- own and is drained by moving, jumping, thrusting and firing missiles. When it's flat, those
+-- actions cut out until it recovers. Recharge faster by channelling your own magicka (hold the
+-- recharge key) or by burning a filled soul gem (press it when your magicka is spent).
+C.POWER = {
+    ENABLED = true,
+    CAPACITY = 1000, -- battery size (power units)
+    START_FULL = true, -- spawn with a full battery
+    PASSIVE_REGEN = 6, -- units/sec the core trickles back on its own
+    -- Limp mode: at or under this charge fraction (0.1 = 10%, and including a dead battery) the
+    -- legs can only crawl -- top speed is capped to LOW_SPEED_FACTOR of the base drive speed, so
+    -- you can always limp to a recharge instead of seizing up completely.
+    LOW_FRACTION = 0.1,
+    LOW_SPEED_FACTOR = 0.1,
+    -- Drains:
+    DRAIN_MOVE = 0.03, -- per unit of ground travelled (≈ speed × this, per second)
+    DRAIN_JUMP = 70, -- per jump launch
+    DRAIN_THRUSTER = 110, -- units/sec while the thrusters burn
+    DRAIN_ROCKET = 45, -- per missile launched (a 3-shot volley costs 3× this)
+    -- Recharge from the pilot / cargo:
+    RECHARGE_KEY = 'R', -- hold while riding to channel your magicka into the core
+    MAGICKA_RATE = 70, -- battery units/sec gained while channelling
+    MAGICKA_COST = 1.0, -- magicka spent per battery unit gained
+    SOULGEM_FACTOR = 3.0, -- battery units per point of a burned soul gem's soul value
+    SOULGEM_DEFAULT = 120, -- assumed soul value if the creature record can't be read
+    POTION_FACTOR = 2.0, -- battery units per point of a magicka-restore potion's restore
+    MAGICKA_BURST = 150, -- magicka drawn by one "channel magicka" pick in the manage menu
+    -- Upgrades bought with gold from the manage menu. step = gain per level; buying level n
+    -- (0-based) costs round(baseCost * costMul^n). Thrusters are a one-off unlock.
+    UPGRADES = {
+        thrusters = { cost = 4000 },
+        capacity = { step = 400, maxLevel = 5, baseCost = 1500, costMul = 1.6 },
+        regen    = { step = 4,   maxLevel = 5, baseCost = 1200, costMul = 1.6 },
+        recharge = { step = 25,  maxLevel = 5, baseCost = 1200, costMul = 1.6 },
+    },
+}
+
+-- The manage/configure menu, opened with this key while riding. Keyboard-driven: Up/Down to
+-- move, Left/Right to adjust, Enter to use/buy, Q/E to switch tab, the key again to close.
+C.MENU_KEY = 'M'
+C.SPEED_LIMIT_MIN = 0.25 -- lowest the Drive-tab speed limiter goes (fraction of top speed)
 
 C.DEBUG_STEPS = false -- log every step to openmw.log
 C.DEBUG_FOLLOW = false -- log follow state once a second
