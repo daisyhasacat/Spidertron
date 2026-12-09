@@ -14,6 +14,51 @@ C.MODELS = {
     joint = 'meshes/m/misc_dwrv_gear00.nif', -- small gear on every hip and knee
 }
 
+-- Roof-mounted headlamps and a ceiling lantern.
+C.LIGHTS_KEY = 'F'
+C.LIGHTS = {
+    { model = 'meshes/spidertron/cabin_lamp.nif', pos = { 0, 0, -36 }, radius = 235, color = { 1, 0.74, 0.43 } },
+    { model = 'meshes/spidertron/headlamp.nif', pos = { -125, 90, 18 }, radius = 770, color = { 1, 0.86, 0.61 } },
+    { model = 'meshes/spidertron/headlamp.nif', pos = { 125, 90, 18 }, radius = 770, color = { 1, 0.86, 0.61 } },
+}
+
+C.MINING = {
+    key = 'Z',
+    model = 'meshes/spidertron/mining_drill.nif',
+    scale = 2.5,            -- Codex spawned it at 1.0 (far too small); bump it up
+    forward = 0,            -- 0 = centred directly under the body (was 216, off to the front)
+    pitchDeg = 0,           -- rotate so the bit points straight DOWN at the ground.
+                            --   The drill mesh already points down (-Z) at 0; 180 flips it up,
+                            --   -90/90 lay it horizontal. Change this if it faces the wrong way.
+    spinSpeed = 12,         -- radians/sec the bit spins about its own axis while actively drilling
+    stowHeight = -70,       -- drill origin below the cabin floor when retracted
+    -- The drill telescopes down to the ground beneath the walker (measured each frame) and plants
+    -- its tip there, instead of hanging at a fixed height in the air. groundGap is how far the
+    -- drill's ORIGIN stays above the detected ground -- raise it if the bit sinks into the floor,
+    -- lower it if the drill floats. extendHeight is only the fallback drop when no ground is found.
+    groundGap = 40,
+    extendHeight = -320,    -- fallback drop below the cabin floor when the ground can't be measured
+    extendSpeed = 700,      -- telescoping speed (units/sec) as it extends out
+    radius = 230,           -- horizontal search radius for an ore node under the body
+    reach = 560,            -- how far below the body the drill can reach ore
+    ore = { ebony = 'ingred_raw_ebony_01', glass = 'ingred_raw_glass_01' },
+    -- Drilling feel. One Z press runs a drilling sequence (Simply Mining's own pick sounds, a HUD
+    -- progress bar that stays visible while piloting, and the vein visibly shrinking) before the
+    -- deposit is spent -- instead of silently vanishing. Yield, bonus pieces (extra diamonds and
+    -- the like) and the drilling time all use Simply Mining's skill/difficulty maths, so a higher
+    -- Mining (or Armorer) skill gives more ore faster. Items go into the Spidertron's hold.
+    durationMult = 0.7,                    -- scales SM's skill-based drilling time (<1 = faster drill)
+    hitInterval = 0.55,                    -- seconds between impact strikes
+    hitVolume = 0.9,
+    -- Simply Mining's pickaxe strike (sound/simplymining/action_mining_metal_01_0N.ogg, N=1..4),
+    -- layered with the vanilla "Heavy Armor Hit" clang, exactly what the hand pick plays.
+    hitSoundPattern = 'Sound/SimplyMining/Action_Mining_Metal_01_0%d.ogg',
+    hitSoundVariants = 4,
+    hitSoundId = 'Heavy Armor Hit',
+    hitSoundFallback = 'Sound/Fx/FabBossClank.wav', -- if Simply Mining's sounds are missing
+    shrinkTo = 0.3,                        -- fraction of its size a vein shrinks to as it's drilled out
+}
+
 -- Body
 C.BODY_DIAMETER = 730 -- body scaled so its widest horizontal extent is this
 C.BODY_HEIGHT = 400 -- body centre above average foot height

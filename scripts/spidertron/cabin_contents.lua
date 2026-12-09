@@ -6,6 +6,16 @@ local util = require('openmw.util')
 local RADIUS = 205
 local CELL_SIZE = 8192 -- Morrowind exterior cells
 local AA_PREVIEW = 'scripts/MoveObjects/Movement/PreviewGlow.lua'
+local MOVED = 2 -- units a plugin object must be from where its plugin put it to count as moved
+
+-- A game or mod plugin's own object (the crates on a silt strider stand, say) still in its
+-- original spot only clips the cabin when the walker parks beside it. Once something has moved
+-- it (the player, Ashlander Architect, another mod) it can ride like anything else.
+local function movedByPlayer(obj)
+    if not obj.contentFile then return true end
+    local ok, start = pcall(function() return obj.startingPosition end)
+    return ok and start ~= nil and (obj.position - start):length() > MOVED
+end
 
 local function new()
     local M = {}
@@ -48,7 +58,8 @@ local function new()
     local function discover(cell, old, inverse, excluded)
         local function scan(source)
             for _, obj in ipairs(source:getAll()) do
-                if canCarry(obj, cell, excluded) and relativePlacement(obj, old, inverse) then
+                if canCarry(obj, cell, excluded) and movedByPlayer(obj)
+                    and relativePlacement(obj, old, inverse) then
                     occupants[obj.id] = obj
                 end
             end

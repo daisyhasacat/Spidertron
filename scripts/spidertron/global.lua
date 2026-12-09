@@ -7,6 +7,7 @@ local types = require('openmw.types')
 local util = require('openmw.util')
 local I = require('openmw.interfaces')
 local C = require('scripts.spidertron.config')
+local miningOre = require('scripts.spidertron.mining_nodes')
 local fuelValue = require('scripts.spidertron.fuel')
 local CabinContents = require('scripts.spidertron.cabin_contents')
 local PodContents = CabinContents.new()
@@ -128,6 +129,227 @@ local function removeThrusterFx()
     flames, thrusterFxTime = {}, 0
 end
 
+local lights, lightRecords = {}, {}
+
+local function removeLights()
+    for _, light in pairs(lights) do
+        if light:isValid() and light.count > 0 then light:remove() end
+    end
+    lights = {}
+end
+
+local function updateLights(cabin, cell)
+    local off = cabin.lightsOff == true
+    local state = off and 'off' or 'on'
+    local records = lightRecords[state]
+    if not records then
+        records = {}
+        lightRecords[state] = records
+    end
+    local v3 = util.vector3
+    local roof = cabin.origin + v3(0, 0, cabin.height)
+    for i, lamp in ipairs(C.LIGHTS) do
+        local target = roof + cabin.rotation * v3(unpack(lamp.pos))
+        if not records[i] then
+            records[i] = world.createRecord(types.Light.createRecordDraft {
+                model = lamp.model, radius = lamp.radius, color = util.color.rgb(unpack(lamp.color)),
+                duration = -1, isDynamic = true, isCarriable = false, isOffByDefault = off,
+            }).id
+        end
+        local light = lights[i]
+        if not light or not light:isValid() or light.count == 0 or light.recordId ~= records[i] then
+            if light and light:isValid() and light.count > 0 then light:remove() end
+            light = world.createObject(records[i], 1)
+            light:teleport(cell, target, cabin.rotation)
+            lights[i] = light
+        elseif not light.enabled or not light.cell or not cell:isInSameSpace(light)
+            or (light.position - target):length() > 0.5
+            or (light.rotation * v3(0, 1, 0) - cabin.rotation * v3(0, 1, 0)):length() > 0.002 then
+            light:teleport(cell, target, cabin.rotation)
+        end
+    end
+end
+
+local drill, drillRecord
+local drillExtend = 0 -- 0 = stowed, 1 = fully extended toward the ground
+local drillSpin = 0   -- accumulated spin angle of the bit (advances only while drilling)
+
+local mining -- active drilling job: { node, oreId, simplyMining, elapsed, nextHit, label } or nil
+
+local function removeDrill()
+    if drill and drill:isValid() and drill.count > 0 then drill:remove() end
+    drill, drillExtend, drillSpin, mining = nil, 0, 0, nil
+end
+
+-- Positions the mining drill centred under the body, pointing down, telescoping out to full
+-- extension so it visibly reaches toward the ore below. Called every frame while the cargo pod
+-- is detached; `dt` drives the extension animation.
+local function updateDrill(cabin, cell, dt)
+    if not drill or not drill:isValid() or drill.count == 0 then
+        drillRecord = drillRecord or world.createRecord(types.Activator.createRecordDraft {
+            name = 'Dwemer Mining Drill', model = C.MINING.model,
+        }).id
+        drill = world.createObject(drillRecord, 1)
+        drill:setScale(C.MINING.scale or 1)
+        drillExtend = 0
+    end
+    -- Target drop: plant the drill origin a little above the ground beneath the walker (sent by
+    -- the player script each frame as cabin.drillGround), clamped to the drill's reach. Falls back
+    -- to a fixed drop when no ground was measured.
+    local stow = C.MINING.stowHeight or -70
+    local target = C.MINING.extendHeight or -320
+    if cabin.drillGround then
+        target = -(cabin.drillGround - (C.MINING.groundGap or 40))
+        target = math.min(stow, math.max(-(C.MINING.reach or 560), target))
+    end
+    local span = math.max(1, math.abs(stow - target))
+    -- Stay stowed against the cabin floor until a drilling job starts, then telescope down to the
+    -- ground; retract back up once drilling ends.
+    local step = (C.MINING.extendSpeed * (dt or 0)) / span
+    local want = mining and 1 or 0
+    if drillExtend < want then drillExtend = math.min(want, drillExtend + step)
+    elseif drillExtend > want then drillExtend = math.max(want, drillExtend - step) end
+    local h = stow + (target - stow) * drillExtend
+    local mount = cabin.origin + cabin.rotation * util.vector3(0, C.MINING.forward or 0, h)
+    local rot = cabin.rotation * util.transform.rotateX(math.rad(C.MINING.pitchDeg or 0))
+    -- Spin the bit about its own (now-vertical) axis while a drilling job is running.
+    if mining then drillSpin = drillSpin + (C.MINING.spinSpeed or 12) * (dt or 0) end
+    rot = rot * util.transform.rotateZ(drillSpin)
+    drill:teleport(cell, mount, rot)
+end
+
+-- The first storage container in the cabin ("Spidertron Storage"), where mined ore is dropped
+-- so it fills the walker's hold rather than the pilot's pockets. nil if none is built yet.
+local function storageContainer()
+    if not parts then return nil end
+    local cabinStart = 1 + #C.LEG_ANGLES * 3
+    for i, item in ipairs(C.CABIN) do
+        if item.kind == 'storage' then
+            local obj = parts[cabinStart + i]
+            if obj and obj:isValid() and obj.count > 0 and obj.type == types.Container then return obj end
+        end
+    end
+    return nil
+end
+
+-- Simply Mining's yield formula (SM_helpers.calcChance), reproduced so the walker's drill gives
+-- the same skill-scaled amount of ore -- including the chance of bonus pieces on rich ores like
+-- diamond. Defaults match SM's out-of-the-box sliders (equalizer 0%, yield 100%).
+local YIELD_EQUALIZER, YIELD_MULT = 0, 100
+local function calcChance(item, difficulty, skill, usesMiningSkill)
+    if not difficulty then return 1 end
+    local armorer = skill + (usesMiningSkill and 5 or 0)
+    if item == 'ingred_diamond_01' then
+        local addExp = math.min(1, armorer / difficulty) ^ 1.5 - 0.2
+        local addLinear = armorer / difficulty / 5
+        local res = 0.5 + addLinear + addExp
+        if res > 1 then res = res ^ 0.7 end
+        res = res / 1.2
+        return (res * (1 - YIELD_EQUALIZER / 100) + 1.5 * (YIELD_EQUALIZER / 100)) * YIELD_MULT / 100
+    end
+    local addExp = math.min(1, armorer / difficulty) ^ 2.5
+    local addLinear = armorer / difficulty / 3.33
+    local res = 0.03 + addLinear + addExp
+    if res > 1 then res = res ^ 0.55 end
+    return (res * (1 - YIELD_EQUALIZER / 100) + 1.5 * (YIELD_EQUALIZER / 100)) * YIELD_MULT / 100
+end
+
+-- Awards the drilled-out deposit. Simply Mining-spawned veins generate a skill-scaled, chance-
+-- rounded amount of their ore (SM_g.getItem); a real placed container just gives up its stocked
+-- contents. Everything lands in the walker's hold (falling back to the pilot if there's none).
+-- Returns a display line for the HUD, or nil to use a "nothing this time" message.
+local function grantOre(job)
+    local player = world.players[1]
+    local node = job.node
+    local dest = storageContainer() or player
+    local destName = (dest == player) and 'your pack' or 'the hold'
+
+    if job.simplyMining and node:isValid() and not node.contentFile then
+        -- Spawned SM vein: skill-based chance yield with bonus rounding.
+        local base = calcChance(job.oreId, job.difficulty, job.skill, job.usesMiningSkill)
+        local count = (job.oreId == 'ingred_diamond_01') and base or base * 2
+        if math.random() < count % 1 then count = count + 1 end
+        count = math.floor(count)
+        if count < 1 then return nil end
+        local ore = world.createObject(job.oreId, count)
+        local name = ore.type.record(ore).name
+        ore:moveInto(dest)
+        return ('Drilled %d %s%s into %s.'):format(count, name, count ~= 1 and 's' or '', destName)
+    end
+
+    -- Real placed container: hand over whatever ore it holds.
+    local deposit = types.Container.content(node)
+    deposit:resolve()
+    local stack = deposit:find(job.oreId)
+    if not stack or stack.count == 0 then return nil end
+    local name = stack.type.record(stack).name
+    local count = stack.count
+    stack:moveInto(dest)
+    return ('Drilled %d %s%s into %s.'):format(count, name, count ~= 1 and 's' or '', destName)
+end
+
+local function miningAbort(message)
+    if mining and message then
+        local p = world.players[1]
+        if p then p:sendEvent('Spidertron_MiningResult', message) end
+    end
+    mining = nil
+end
+
+-- Plays Simply Mining's pickaxe strike on the drill (the metal "action mining" sample layered
+-- with the vanilla "Heavy Armor Hit" clang), falling back to a clank if SM's sounds are absent.
+local function playMiningStrike()
+    if not (drill and drill:isValid() and C.SOUND and C.SOUND.enabled) then return end
+    local vol = (C.MINING.hitVolume or 0.9) * (C.SOUND.volume or 1)
+    local n = math.random(1, C.MINING.hitSoundVariants or 1)
+    local file = (C.MINING.hitSoundPattern or ''):format(n)
+    local ok = file ~= '' and pcall(core.sound.playSoundFile3d, file, drill, { volume = vol })
+    if not ok and C.MINING.hitSoundFallback then
+        playSound(drill, C.MINING.hitSoundFallback, { volume = vol })
+    end
+    if C.MINING.hitSoundId then pcall(core.sound.playSound3d, C.MINING.hitSoundId, drill, { volume = vol }) end
+end
+
+-- Advances the active drilling job once per update: keeps the drill over the deposit, strikes
+-- with Simply Mining's pick sound on an interval, shrinks the vein as it's worked (like SM),
+-- streams progress to the pilot's HUD, and on completion awards the ore and spends the deposit.
+local function advanceMining(dt)
+    local job = mining
+    if not job then return end
+    local node, player = job.node, world.players[1]
+    if not player or not node or not node:isValid() or node.count == 0 or not node.enabled then
+        miningAbort(); return
+    end
+    if drill and drill:isValid() then
+        local d = node.position - drill.position
+        local r = (C.MINING.radius or 230) + 90
+        if d.x^2 + d.y^2 > r^2 or d.z > 220 or d.z < -(C.MINING.reach or 560) - 120 then
+            miningAbort('Spidertron: the drill lost the deposit.'); return
+        end
+    end
+    job.elapsed = job.elapsed + (dt or 0)
+    job.nextHit = (job.nextHit or 0) - (dt or 0)
+    if job.nextHit <= 0 then
+        job.nextHit = job.nextHit + (C.MINING.hitInterval or 0.55)
+        playMiningStrike()
+    end
+    local frac = math.min(1, job.elapsed / math.max(0.1, job.duration or 2.4))
+    -- Shrink SM-spawned veins toward C.MINING.shrinkTo as they're drilled out.
+    if job.simplyMining and not node.contentFile and job.startScale then
+        local shrink = C.MINING.shrinkTo or 0.3
+        node:setScale(job.startScale * (1 - (1 - shrink) * frac))
+    end
+    player:sendEvent('Spidertron_MiningProgress', { progress = frac, label = job.label })
+    if frac >= 1 then
+        mining = nil
+        local diffMod = 0.7 + (job.difficulty or 1) / 70
+        player:sendEvent('Spidertron_MineExp', { amount = diffMod * 2.1, miningSkill = job.usesMiningSkill })
+        local line = grantOre(job)
+        if job.simplyMining and node:isValid() and not node.contentFile then node:remove() end
+        player:sendEvent('Spidertron_MiningResult', line or 'The vein yielded nothing this time.')
+    end
+end
+
 local function cabinExclusions()
     local excluded = {}
     for _, obj in ipairs(parts or {}) do excluded[obj.id] = true end
@@ -135,11 +357,15 @@ local function cabinExclusions()
     for _, obj in pairs(boltTrails) do excluded[obj.id] = true end
     for _, entry in ipairs(fading) do excluded[entry.obj.id] = true end
     for _, obj in pairs(flames) do excluded[obj.id] = true end
+    for _, obj in pairs(lights) do excluded[obj.id] = true end
+    if drill then excluded[drill.id] = true end
     return excluded
 end
 
 -- Collect the cabin's containers before rebuilding so each keeps its contents.
 local function removeParts(keepStorage)
+    removeLights()
+    removeDrill()
     if not parts then return end
     local body = parts[1]
     if C.SOUND and body and body:isValid() and body.count > 0 then
@@ -201,10 +427,23 @@ local function spawn(data)
     end
     for i, item in ipairs(C.CABIN) do
         local pos = item.pos or { 0, 0, 0 }
+        local reuse = oldStorage[i]
         if i == C.CARGO_SLOT and cargoDetached then
-            parts[#parts + 1] = oldStorage[i]
+            parts[#parts + 1] = reuse
         else
-            place(ids.cabin[i], util.vector3(pos[1], pos[2], C.BODY_HEIGHT + 60 + pos[3]), oldStorage[i])
+            local offset = util.vector3(pos[1], pos[2], C.BODY_HEIGHT + 60 + pos[3])
+            if item.kind == 'storage' and reuse and reuse.cell and not reuse.cell:isInSameSpace(player) then
+                -- Register fresh locker geometry in the destination scene. Moving the
+                -- old lockers from an inactive interior can leave them without bounds.
+                place(ids.cabin[i], offset)
+                local dest = types.Container.inventory(parts[#parts])
+                local source = types.Container.inventory(reuse)
+                source:resolve()
+                for _, stack in ipairs(source:getAll()) do stack:moveInto(dest) end
+                reuse:remove()
+            else
+                place(ids.cabin[i], offset, reuse)
+            end
         end
     end
     -- joints: a hip gear and a knee gear per leg
@@ -587,6 +826,8 @@ local function applyPose(dt)
     if data.rider then setPlayerPosition(data.rider.pos, data.rider.yawDelta) end
     local body = parts[1]
     if data.cabin and body and body:isValid() and body.cell then
+        updateLights(data.cabin, body.cell)
+        if cargoDetached then updateDrill(data.cabin, body.cell, dt or 0); advanceMining(dt or 0) end
         CabinContents.update(data.cabin, body.cell, dt or 0, cabinExclusions())
         local ids = CabinContents.changedIds()
         if ids then world.players[1]:sendEvent('Spidertron_CabinContents', ids) end
@@ -651,7 +892,7 @@ return {
             return { recordIds = recordIds, parts = parts, bolts = stray,
                 cargoDetached = cargoDetached, cabinContents = CabinContents.save(),
                 podContents = PodContents.save(), podDoorMarker = podDoorMarker,
-                remoteId = remoteId, remoteGranted = remoteGranted }
+                remoteId = remoteId, remoteGranted = remoteGranted, lights = lights, lightRecords = lightRecords, drill = drill, drillRecord = drillRecord }
         end,
         onLoad = function(saved)
             CabinContents.load(saved and saved.cabinContents)
@@ -662,7 +903,12 @@ return {
             recordIds = saved.recordIds
             replaceLegPipes = recordIds and recordIds.signature ~= modelSignature()
             parts = saved.parts
+            drill, drillRecord = saved.drill, saved.drillRecord
+            lights = saved.lights or {}
+            lightRecords = saved.lightRecords or {}
+            if lightRecords[1] then lightRecords = {} end -- replace older invisible light records
             cargoDetached = saved.cargoDetached == true
+            if not cargoDetached then removeDrill() end
             remoteId = saved.remoteId
             remoteGranted = saved.remoteGranted == true
             -- Forget the scale cache so the next pose re-applies every part's scale, whatever
@@ -677,6 +923,40 @@ return {
         end,
     },
     eventHandlers = {
+        Spidertron_Mine = function(data)
+            if not cargoDetached then return end
+            local node = data.node
+            local player = world.players[1]
+            local body = parts and parts[1]
+            if not player or not body or not body:isValid() or not node or not node:isValid()
+                or node.type ~= types.Container or not node.enabled
+                or not body.cell or not body.cell:isInSameSpace(node) then return end
+            local oreId, simplyMining, difficulty = miningOre(node.recordId)
+            if not oreId or types.Lockable.isLocked(node) or types.Lockable.getTrapSpell(node) then return end
+            if not drill or not drill:isValid() then return end
+            local delta = node.position - drill.position
+            local r = (C.MINING.radius or 230) + 60
+            if delta.x^2 + delta.y^2 > r^2 or delta.z > 200 or delta.z < -C.MINING.reach - 100 then return end
+            -- Already drilling this deposit? Let the sequence run rather than restarting it.
+            if mining and mining.node and mining.node:isValid() and mining.node.id == node.id then return end
+            local label = 'ore'
+            local okRec, rec = pcall(function() return types.Ingredient.records[oreId] end)
+            if okRec and rec and rec.name then label = rec.name end
+            -- Simply Mining's skill-scaled drilling time (SM_mineOre): harder ores than your skill
+            -- take longer, easier ones are quicker; real placed veins are faster like SM's vanilla.
+            local skill = data.skill or 5
+            local diff = difficulty or 1
+            local duration = 3.75
+            if diff > skill then duration = duration + (diff - skill) / 10
+            else duration = math.max(1, duration - (skill - diff) / 100) end
+            if node.contentFile then duration = duration * 0.66 end
+            duration = duration * (C.MINING.durationMult or 1)
+            mining = { node = node, oreId = oreId, simplyMining = simplyMining, difficulty = diff,
+                skill = skill, usesMiningSkill = data.usesMiningSkill == true,
+                elapsed = 0, nextHit = 0, duration = duration, label = label,
+                startScale = node.scale }
+            player:sendEvent('Spidertron_MiningProgress', { progress = 0, label = label })
+        end,
         Spidertron_Spawn = spawn,
         Spidertron_CabinPlacement = function(obj)
             CabinContents.onPlacement(obj)
@@ -697,6 +977,7 @@ return {
                 lastScale[cargoIndex] = nil
             end
             cargoDetached = data.detached == true
+            if not cargoDetached then removeDrill() end
             pendingPose = nil
             PodContents.reset()
             reportPodParts = not cargoDetached

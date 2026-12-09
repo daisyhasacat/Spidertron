@@ -1,78 +1,153 @@
--- Spidertron manage/configure menu: a keyboard-driven panel opened with C.MENU_KEY while riding.
+-- Spidertron manage/configure menu: a mouse-driven, tab-navigated panel opened with C.MENU_KEY
+-- while riding. Styled to match Morrowind's own windows (native MWUI box background and font
+-- colours). Opening it puts the game into the engine Interface mode, so the cursor appears and
+-- the world pauses; closing drops the mode again. Keyboard navigation still works as a fallback.
+--
 -- Three tabs:
---   Fuel     -- burn soul gems / magicka-restore potions, or channel your own magicka, for power
+--   Fuel     -- burn soul gems / magicka-restore potions, or channel your magicka, for power
 --   Drive    -- speed limiter, auto-turret, systems readout
 --   Upgrades -- spend gold on thrusters, capacity, generation and recharge
 --
--- Pure front end: it reads/acts through the power module and a small context table the player
--- script supplies (gold, speed limit, turret). player.lua routes key presses here while it's
--- open and suspends driving so the nav keys don't also move the walker.
+-- Pure front end: it reads/acts through the power module (requestItem / requestUpgrade run as
+-- global transactions, their result arriving back as M.notice) and a small context table the
+-- player script supplies (gold, speed limit, turret).
 
 local ui = require('openmw.ui')
 local util = require('openmw.util')
-local I = require('openmw.interfaces')
+local async = require('openmw.async')
+local core = require('openmw.core')
 local input = require('openmw.input')
 local types = require('openmw.types')
 local self = require('openmw.self')
+local I = require('openmw.interfaces')
 local C = require('scripts.spidertron.config')
 local power = require('scripts.spidertron.power')
 
 local v2 = util.vector2
 
-local COLOR_DIM = util.color.rgb(0.60, 0.54, 0.42)
-local COLOR_TEXT = util.color.rgb(0.88, 0.83, 0.70)
-local COLOR_GOLD = util.color.rgb(0.96, 0.81, 0.46)
-local COLOR_GOOD = util.color.rgb(0.58, 0.82, 0.55)
-local COLOR_BAD = util.color.rgb(0.92, 0.40, 0.30)
+-- Native Morrowind font palette (from the game's GMST settings), with sane fallbacks.
+local function gmstColor(name, r, g, b)
+    local ok, s = pcall(core.getGMST, name)
+    if ok and type(s) == 'string' and s ~= '' then
+        local okc, c = pcall(util.color.commaString, s)
+        if okc and c then return c end
+    end
+    return util.color.rgb(r, g, b)
+end
+local COLOR_TEXT   = gmstColor('FontColor_color_normal', 0.79, 0.64, 0.38)
+local COLOR_OVER   = gmstColor('FontColor_color_normal_over', 0.87, 0.78, 0.62)
+local COLOR_GOLD   = gmstColor('FontColor_color_header', 0.87, 0.76, 0.49)
+local COLOR_ACTIVE = gmstColor('FontColor_color_active', 0.38, 0.44, 0.79)
+local COLOR_DIM    = gmstColor('FontColor_color_disabled', 0.60, 0.50, 0.35)
+local COLOR_GOOD   = gmstColor('FontColor_color_fatigue', 0.42, 0.75, 0.34)
+local COLOR_BAD    = gmstColor('FontColor_color_negative', 0.80, 0.22, 0.18)
 
 local TABS = { 'Fuel', 'Drive', 'Upgrades' }
 
 local M = {
     open = false,
     tab = 1,
-    sel = 1,
-    rows = {}, -- rows of the current tab, rebuilt each render: { text, value, color, action, adjust }
-    ctx = nil, -- set by init: { gold(), getSpeedLimit(), setSpeedLimit(f), turretOn(), toggleTurret() }
-    notice = nil, -- transient status line in the footer
+    sel = 1, -- keyboard cursor
+    hover = nil, -- id of the element under the mouse
+    rows = {}, -- current tab rows: { text, value, color, action, adjust }
+    ctx = nil, -- { gold(), getSpeedLimit(), setSpeedLimit(f), turretOn(), toggleTurret() }
+    notice = nil, -- transient status line (also set by player.lua on transaction results)
     element = nil,
     lastKey = nil,
+    _mode = false, -- whether we currently hold the engine Interface mode
 }
 
 function M.init(ctx) M.ctx = ctx end
 function M.isOpen() return M.open end
 
 ---------------------------------------------------------------------------
--- Sizing / building blocks (mirrors hud.lua's Dwemer style)
+-- Native-styled building blocks. Mirrors LuaMultiMark's "Morrowind" style so
+-- this reads like the game's own service windows (e.g. Travel): a thick box
+-- frame, vanilla framed buttons built from the menu_button_frame textures, a
+-- boxed list, blue "active" selection and bright-sand hover. Sizes are raw
+-- logical pixels (the engine scales the Windows layer), as in MultiMark.
 ---------------------------------------------------------------------------
 
 local function screen() return ui.layers[ui.layers.indexOf('HUD')].size end
-local function unit() return screen().y / 720 * (tonumber(C.HUD_SCALE) or 1) end
-local function px(n) return math.floor(n * unit() + 0.5) end
 
-local function text(s, size, color, extra)
-    local props = { text = tostring(s), textSize = px(size), textColor = color or COLOR_TEXT,
-        textShadow = true, textShadowColor = util.color.rgba(0, 0, 0, 0.8) }
-    for k, v in pairs(extra or {}) do props[k] = v end
+local ALIGN_MID, ALIGN_END = ui.ALIGNMENT.Center, ui.ALIGNMENT.End
+local S = { width = 340, pad = 10, titleH = 24, subH = 20, rowH = 20, btnH = 24, gap = 6 }
+
+local function tex(path) return ui.texture { path = path } end
+local FRAME = {
+    tl = tex('textures/menu_button_frame_top_left_corner.dds'),
+    tr = tex('textures/menu_button_frame_top_right_corner.dds'),
+    bl = tex('textures/menu_button_frame_bottom_left_corner.dds'),
+    br = tex('textures/menu_button_frame_bottom_right_corner.dds'),
+    t  = tex('textures/menu_button_frame_top.dds'),
+    b  = tex('textures/menu_button_frame_bottom.dds'),
+    l  = tex('textures/menu_button_frame_left.dds'),
+    r  = tex('textures/menu_button_frame_right.dds'),
+}
+
+local function text(str, color, props)
+    props = props or {}
+    props.text = tostring(str or '')
+    props.textColor = color or COLOR_TEXT
     return { type = ui.TYPE.Text, template = I.MWUI.templates.textNormal, props = props }
 end
 
-local function textBox(s, size, color, w, h, alignH)
-    return text(s, size, color, { autoSize = false, size = v2(w, h),
-        textAlignH = alignH or ui.ALIGNMENT.Start, textAlignV = ui.ALIGNMENT.Center })
-end
-
-local function gap(w, h) return { props = { size = v2(w or 0, h or 0) } } end
-
-local function flex(horizontal, content, extra)
-    local props = { horizontal = horizontal, arrange = ui.ALIGNMENT.Center, align = ui.ALIGNMENT.Center }
+local function image(resource, position, size, extra)
+    local props = { resource = resource, position = position, size = size }
     for k, v in pairs(extra or {}) do props[k] = v end
-    return { type = ui.TYPE.Flex, props = props, content = ui.content(content) }
+    return { type = ui.TYPE.Image, props = props }
 end
 
-local function padded(inner) return { template = I.MWUI.templates.padding, content = ui.content { inner } } end
+local function widget(position, size, content, extra)
+    local layout = { type = ui.TYPE.Widget, props = { position = position, size = size },
+        content = ui.content(content or {}) }
+    for k, v in pairs(extra or {}) do layout[k] = v end
+    return layout
+end
+
+-- Mouse events for an interactive widget, tracked by `id` so the next render can brighten it.
+local function clickEvents(id, onClick)
+    return {
+        mouseClick = async:callback(function() if onClick then onClick() end; M.render() end),
+        focusGain = async:callback(function() M.hover = id; M.render() end),
+        focusLoss = async:callback(function() if M.hover == id then M.hover = nil; M.render() end end),
+    }
+end
+
+local function hovered(id) return M.hover == id end
+
+-- Measures a UTF-8 label at the vanilla font's ~9px advance (counts code points).
+local function textWidth(str) return select(2, tostring(str):gsub('[^\128-\191]', '')) * 9 end
+local function buttonWidth(label, minW) return math.max(minW or 56, textWidth(label) + 16) end
+
+-- A vanilla MW_Button: the eight frame textures around a centred label that brightens on hover.
+-- onClick = nil draws it inert and greyed. opts: width, height, color (overrides the label tint,
+-- e.g. blue for the active tab). Returns the layout and its width.
+local function button(id, label, position, onClick, opts)
+    opts = opts or {}
+    local w = opts.width or buttonWidth(label, opts.minW)
+    local h = opts.height or S.btnH
+    local color
+    if not onClick then color = COLOR_DIM
+    elseif hovered(id) then color = COLOR_OVER
+    else color = opts.color or COLOR_TEXT end
+    local node = widget(position, v2(w, h), {
+        image(FRAME.tl, v2(0, 0), v2(4, 4)),
+        image(FRAME.t,  v2(4, 0), v2(w - 8, 4), { tileH = true }),
+        image(FRAME.tr, v2(w - 4, 0), v2(4, 4)),
+        image(FRAME.l,  v2(0, 4), v2(4, h - 8), { tileV = true }),
+        image(FRAME.r,  v2(w - 4, 4), v2(4, h - 8), { tileV = true }),
+        image(FRAME.bl, v2(0, h - 4), v2(4, 4)),
+        image(FRAME.b,  v2(4, h - 4), v2(w - 8, 4), { tileH = true }),
+        image(FRAME.br, v2(w - 4, h - 4), v2(4, 4)),
+        text(label, color, { relativePosition = v2(0.5, 0.5), anchor = v2(0.5, 0.5) }),
+    })
+    if onClick then node.events = clickEvents(id, onClick) end
+    return node, w
+end
 
 ---------------------------------------------------------------------------
--- Row builders per tab
+-- Row builders per tab (data only; presentation happens in layout)
 ---------------------------------------------------------------------------
 
 local function fuelRows()
@@ -93,10 +168,10 @@ local function fuelRows()
     for _, f in ipairs(power.fuelItems()) do
         local tag = f.kind == 'soul' and 'soul gem' or 'potion'
         rows[#rows + 1] = {
-            text = ('%s  (%s%s)'):format(f.name, tag, f.count > 1 and (' ×' .. f.count) or ''),
+            text = ('%s  (%s%s)'):format(f.name, tag, f.count > 1 and (' x' .. f.count) or ''),
             value = ('+%d'):format(f.units),
             action = function()
-                M.notice = power.requestItem(f.item) and 'Converting fuel…' or 'Core full or fuel unavailable'
+                M.notice = power.requestItem(f.item) and 'Converting fuel...' or 'Core full or fuel unavailable'
             end,
         }
     end
@@ -142,20 +217,17 @@ local function upgradeRows()
     for _, u in ipairs(UPGRADE_LIST) do
         local cost = power.upgradeCost(u.key)
         local owned
-        if u.key == 'thrusters' then
-            owned = power.thrustersUnlocked() and 'Owned' or nil
-        else
-            owned = ('Lv %d'):format(power.upgrades[u.key] or 0)
-        end
+        if u.key == 'thrusters' then owned = power.thrustersUnlocked() and 'Owned' or nil
+        else owned = ('Lv %d'):format(power.upgrades[u.key] or 0) end
         local value
         if not cost then value = (u.key == 'thrusters' and 'Owned') or 'MAX'
-        else value = ('%s  →  %dg'):format(owned or '', cost) end
+        else value = ('%s  ->  %dg'):format(owned or '', cost) end
         rows[#rows + 1] = {
             text = u.name, value = value,
             color = cost and (M.ctx.gold() >= cost and COLOR_TEXT or COLOR_DIM) or COLOR_GOOD,
             action = cost and function()
                 if M.ctx.gold() < cost then M.notice = 'Not enough gold'; return end
-                if power.requestUpgrade(u.key) then M.notice = 'Installing upgrade…' end
+                if power.requestUpgrade(u.key) then M.notice = 'Installing upgrade...' end
             end or nil,
         }
     end
@@ -172,72 +244,123 @@ end
 -- Layout
 ---------------------------------------------------------------------------
 
-local function tabBar(width)
-    local cells = {}
-    for i, name in ipairs(TABS) do
-        local on = i == M.tab
-        cells[#cells + 1] = textBox((on and '[ ' .. name .. ' ]' or name), 13,
-            on and COLOR_GOLD or COLOR_DIM, math.floor(width / #TABS), px(22), ui.ALIGNMENT.Center)
+-- One sand-coloured prompt under the tabs, like the Travel window's "Select a destination:".
+local SUBTITLE = {
+    'Convert items or your own magicka into power',
+    'Tune the walker\'s drive systems',
+    'Spend gold to improve the walker',
+}
+
+-- A single list line inside the boxed list: label at the left, value at the right. Selection is
+-- the vanilla blue "active" colour and hover the bright-sand "over" colour, exactly as the game's
+-- service lists. Adjust rows carry small framed - / + buttons flanking their value.
+local function rowWidget(row, i, rowW)
+    local id = 'row' .. i
+    local selected = i == M.sel
+    local color = (selected and COLOR_ACTIVE) or (hovered(id) and COLOR_OVER) or (row.color or COLOR_TEXT)
+    local parts = {
+        text(row.text, color, { position = v2(4, 0), relativePosition = v2(0, 0.5), anchor = v2(0, 0.5) }),
+    }
+    if row.adjust then
+        local bw, valW = 24, 50
+        local plusX = rowW - bw
+        local valX = plusX - valW
+        local minusX = valX - bw
+        parts[#parts + 1] = text(row.value or '', color, { autoSize = false, position = v2(valX, 0),
+            size = v2(valW, S.rowH), textAlignH = ALIGN_MID, textAlignV = ALIGN_MID })
+        parts[#parts + 1] = button('minus', '-', v2(minusX, 0),
+            function() M.sel = i; row.adjust(-1) end, { width = bw, height = S.rowH })
+        parts[#parts + 1] = button('plus', '+', v2(plusX, 0),
+            function() M.sel = i; row.adjust(1) end, { width = bw, height = S.rowH })
+    else
+        parts[#parts + 1] = text(row.value or '', color,
+            { position = v2(-4, 0), relativePosition = v2(1, 0.5), anchor = v2(1, 0.5) })
     end
-    return flex(true, cells)
+    local node = widget(nil, v2(rowW, S.rowH), parts)
+    if row.action then node.events = clickEvents(id, function() M.sel = i; row.action() end) end
+    return node
 end
 
-local function rowWidget(row, selected, width)
-    local marker = selected and '‣ ' or '  '
-    local keyW = math.floor(width * 0.62)
-    local line = flex(true, {
-        textBox(marker .. row.text, 12, selected and COLOR_GOLD or (row.color or COLOR_TEXT), keyW, px(18)),
-        textBox(row.value or '', 12, selected and COLOR_GOLD or (row.color or COLOR_TEXT),
-            width - keyW, px(18), ui.ALIGNMENT.End),
-    })
-    if selected then
-        return { template = I.MWUI.templates.boxTransparentThick, content = ui.content { padded(line) } }
-    end
-    return padded(line)
+-- The rows stacked in a thin vanilla box frame (the game's list control).
+local function listBox(rows, position)
+    local rowW = S.width - 4 -- the box template eats ~2px of border each side
+    local body = {}
+    for i, row in ipairs(rows) do body[#body + 1] = rowWidget(row, i, rowW) end
+    local listH = math.max(S.rowH, #rows * S.rowH)
+    return {
+        template = I.MWUI.templates.box,
+        props = { position = position },
+        content = ui.content {
+            widget(nil, v2(rowW, listH), {
+                { type = ui.TYPE.Flex, props = { position = v2(0, 0) }, content = ui.content(body) },
+            }),
+        },
+    }, listH + 4
 end
 
 local function layout()
-    local width = px(360)
     local rows = M.rows
     if M.sel > #rows then M.sel = #rows end
     if M.sel < 1 then M.sel = 1 end
+    local innerW = S.width
+    local content, y = {}, 0
 
-    local body = { tabBar(width), gap(0, px(6)) }
-    local start = math.max(1, M.sel - 8)
-    for i = start, math.min(#rows, start + 8) do
-        local row = rows[i]
-        body[#body + 1] = rowWidget(row, i == M.sel, width)
-        body[#body + 1] = gap(0, px(2))
+    -- Title, centred in header colour, with the live power reading at the right (like the
+    -- Travel window's gold total).
+    local frac = power.fraction()
+    content[#content + 1] = widget(v2(0, y), v2(innerW, S.titleH), {
+        text('Spidertron', COLOR_GOLD, { relativePosition = v2(0.5, 0.5), anchor = v2(0.5, 0.5) }),
+        text(('%d%%'):format(math.floor(frac * 100 + 0.5)), frac > 0.2 and COLOR_GOOD or COLOR_BAD,
+            { position = v2(-2, 0), relativePosition = v2(1, 0.5), anchor = v2(1, 0.5) }),
+    })
+    y = y + S.titleH
+
+    -- Tabs as a row of vanilla framed buttons; the active one's label tinted blue.
+    local tabX = 0
+    for i, name in ipairs(TABS) do
+        local b, w = button('tab' .. i, name, v2(tabX, y),
+            function() if M.tab ~= i then M.tab, M.sel = i, 1 end end,
+            { color = i == M.tab and COLOR_ACTIVE or nil })
+        content[#content + 1] = b
+        tabX = tabX + w + 4
     end
+    y = y + S.btnH + 4
 
-    local footer = text('Up/Down move   Left/Right adjust   Enter use   Q/E tab   ' .. C.MENU_KEY .. ' close',
-        10, COLOR_DIM)
+    -- Prompt line (or the transient notice when there is one).
+    content[#content + 1] = widget(v2(0, y), v2(innerW, S.subH), {
+        text(M.notice or SUBTITLE[M.tab] or '', M.notice and COLOR_GOLD or COLOR_TEXT,
+            { position = v2(2, 0), relativePosition = v2(0, 0.5), anchor = v2(0, 0.5) }),
+    })
+    y = y + S.subH + 2
 
-    local content = {
-        flex(true, {
-            textBox('SPIDERTRON  ·  MANAGE', 16, COLOR_GOLD, math.floor(width * 0.68), px(24)),
-            textBox(('%d%%'):format(math.floor(power.fraction() * 100 + 0.5)), 14,
-                power.fraction() > 0.2 and COLOR_GOOD or COLOR_BAD,
-                width - math.floor(width * 0.68), px(24), ui.ALIGNMENT.End),
-        }),
-        gap(0, px(6)),
-        flex(false, body, { arrange = ui.ALIGNMENT.Start }),
-        gap(0, px(8)),
-        text(M.notice or (#rows > 9 and ('%d / %d'):format(M.sel, #rows) or ''), 11, COLOR_TEXT),
-        gap(0, px(2)),
-        footer,
-    }
+    -- The list.
+    local box, boxH = listBox(rows, v2(0, y))
+    content[#content + 1] = box
+    y = y + boxH + S.gap
 
+    -- Bottom line: keyboard hint at the left, a framed Close button right-aligned.
+    local closeW = buttonWidth('Close')
+    content[#content + 1] = widget(v2(0, y), v2(innerW - closeW - 6, S.btnH), {
+        text('Q / E switch tabs', COLOR_DIM, { relativePosition = v2(0, 0.5), anchor = v2(0, 0.5) }),
+    })
+    content[#content + 1] = button('close', 'Close', v2(innerW - closeW, y), function() M.setOpen(false) end)
+    y = y + S.btnH
+
+    local outerW, outerH = innerW + 2 * S.pad, y + 2 * S.pad
     return {
         layer = 'Windows',
-        template = I.MWUI.templates.boxTransparentThick,
-        props = { relativePosition = v2(0.5, 0.5), anchor = v2(0.5, 0.5) },
-        content = ui.content { padded(flex(false, content, { arrange = ui.ALIGNMENT.Start })) },
+        template = I.MWUI.templates.boxSolidThick,
+        props = { anchor = v2(0.5, 0.5), relativePosition = v2(0.5, 0.5), name = 'Spidertron_Menu' },
+        content = ui.content {
+            widget(nil, v2(outerW, outerH), {
+                widget(v2(S.pad, S.pad), v2(innerW, y), content),
+            }),
+        },
     }
 end
 
 local function fingerprint()
-    local p = { M.tab, M.sel, M.notice or '', math.floor(power.fraction() * 100), screen().y }
+    local p = { M.tab, M.sel, M.hover or '', M.notice or '', math.floor(power.fraction() * 100), screen().y }
     for _, r in ipairs(M.rows) do p[#p + 1] = (r.text or '') .. '=' .. (r.value or '') end
     return table.concat(p, '|')
 end
@@ -258,19 +381,35 @@ end
 
 function M.destroy()
     if M.element then M.element:destroy() end
-    M.element, M.lastKey = nil, nil
+    M.element, M.lastKey, M.hover = nil, nil, nil
 end
 
+-- True while the engine is in the Interface mode we opened (so player.lua can tell our mode
+-- apart from the player opening some other window, and can notice an external close via Esc).
+function M.modeActive() return M.open and I.UI.getMode() == I.UI.MODE.Interface end
+
 function M.setOpen(on)
+    on = on and true or false
     if on == M.open then return end
     M.open = on
-    if on then M.sel, M.notice = 1, nil; M.render()
-    else M.destroy() end
+    if on then
+        M.sel, M.notice, M.hover = 1, nil, nil
+        -- Interface mode gives us the mouse cursor and pauses the world; no stock windows shown.
+        if I.UI.getMode() ~= I.UI.MODE.Interface then
+            pcall(I.UI.addMode, I.UI.MODE.Interface, { windows = {} })
+        end
+        M._mode = true
+        M.render()
+    else
+        M.destroy()
+        if M._mode and I.UI.getMode() == I.UI.MODE.Interface then pcall(I.UI.removeMode, I.UI.MODE.Interface) end
+        M._mode = false
+    end
 end
 
 function M.toggle() M.setOpen(not M.open) end
 
--- Handle a key while the menu is open. Returns true if it was consumed.
+-- Keyboard fallback. Returns true if the key was consumed.
 function M.handleKey(code)
     if not M.open then return false end
     local K = input.KEY

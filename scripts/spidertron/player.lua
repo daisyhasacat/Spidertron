@@ -32,6 +32,7 @@ local I = require('openmw.interfaces')
 local storage = require('openmw.storage')
 local async = require('openmw.async')
 local C = require('scripts.spidertron.config')
+local miningOre = require('scripts.spidertron.mining_nodes')
 local hud = require('scripts.spidertron.hud')
 
 -- Settings page (Options > Scripts > Spidertron): live-tunes the config values below.
@@ -828,7 +829,16 @@ local function buildPose(dt, thrusting)
             }
         end
     end
-    return pose, exhaust, { origin = cabinFloor, rotation = levelRot, height = m.cabinRoofHeight }
+    -- While the cargo pod is off, the mining drill is deployed: measure the ground straight below
+    -- the cabin so the global script can telescope the drill down to it instead of leaving it
+    -- hanging in midair. drillGround is the drop (in units) from the cabin floor to the ground.
+    local drillGround
+    if S.cargoDetached then
+        local gz = groundAt(cabinFloor, cabinFloor.z + 60, cabinFloor.z - 1200, true) or terrainAt(cabinFloor)
+        if gz then drillGround = cabinFloor.z - gz end
+    end
+    return pose, exhaust, { origin = cabinFloor, rotation = levelRot, height = m.cabinRoofHeight,
+        lightsOff = S.lightsOff, drillGround = drillGround }
 end
 
 ---------------------------------------------------------------------------
@@ -2657,7 +2667,7 @@ local CONTROL_HINTS = {
     { 'Space', 'Jump' }, { 'E', 'Thrust' },
     { 'I', 'Fire' }, { 'X', 'Dismount' },
     { 'R', 'Recharge' }, { 'O', 'Controls' },
-    { C.MENU_KEY, 'Manage' },
+    { C.MENU_KEY, 'Manage' }, { C.MINING.key, 'Mine below' },
 }
 
 local function updateControlsHud()
@@ -2690,6 +2700,7 @@ local function updateControlsHud()
             { label = 'Turret', key = 'G', on = weapons.auto == true },
             { label = 'Steer', key = 'C', on = S.camSteer == true },
             { label = 'Follow', key = 'L', on = S.follow ~= nil },
+            { label = 'Lights', key = C.LIGHTS_KEY, on = not S.lightsOff },
         },
         power = power.enabled() and {
             fraction = power.fraction(),
@@ -2728,12 +2739,215 @@ local function remoteCommand(key)
     end
 end
 
+---------------------------------------------------------------------------
+-- Mining feedback HUD. The game HUD (and ui.showMessage with it) is hidden while piloting via
+-- I.UI.setHudVisibility(false), so drilling progress and the result are drawn as our own
+-- elements on the HUD layer, which stay visible. The progress bar is streamed from the global
+-- drilling job; a short-lived toast reports the outcome.
+---------------------------------------------------------------------------
+
+local mineHud, mineHudHideAt
+local mineToast, mineToastHideAt
+local MINE_BAR_W, MINE_BAR_H = 200, 18
+
+local function destroyMineHud() if mineHud then mineHud:destroy(); mineHud = nil end end
+local function destroyMineToast() if mineToast then mineToast:destroy(); mineToast = nil end end
+
+local function showMineProgress(progress, label)
+    local v2 = util.vector2
+    local frac = math.max(0, math.min(1, progress or 0))
+    local fillW = math.floor(MINE_BAR_W * frac)
+    local pct = math.floor(frac * 100 + 0.5) .. '%'
+    local layout = {
+        layer = 'HUD',
+        template = I.MWUI.templates.boxTransparentThick or I.MWUI.templates.boxTransparent,
+        props = { relativePosition = v2(0.5, 0.78), anchor = v2(0.5, 0.5) },
+        content = ui.content {
+            { template = I.MWUI.templates.padding, content = ui.content {
+                { type = ui.TYPE.Flex, props = { horizontal = false, align = ui.ALIGNMENT.Center },
+                    content = ui.content {
+                        { type = ui.TYPE.Text, template = I.MWUI.templates.textNormal,
+                            props = { text = ('Drilling %s'):format(label or 'ore'),
+                                textColor = util.color.rgb(0.85, 0.78, 0.55) } },
+                        { props = { size = v2(1, 3) } },
+                        { type = ui.TYPE.Widget, props = { size = v2(MINE_BAR_W + 4, MINE_BAR_H + 4) },
+                            content = ui.content {
+                                { type = ui.TYPE.Image, props = { resource = ui.texture { path = 'black' },
+                                    size = v2(MINE_BAR_W + 4, MINE_BAR_H + 4), position = v2(0, 0) } },
+                                { type = ui.TYPE.Image, props = { resource = ui.texture { path = 'white' },
+                                    color = util.color.rgb(0.85, 0.72, 0.4),
+                                    size = v2(fillW, MINE_BAR_H), position = v2(2, 2) } },
+                                { type = ui.TYPE.Text, template = I.MWUI.templates.textNormal,
+                                    props = { text = pct, autoSize = false, size = v2(MINE_BAR_W, MINE_BAR_H),
+                                        position = v2(2, 2), textAlignH = ui.ALIGNMENT.Center,
+                                        textAlignV = ui.ALIGNMENT.Center, textColor = util.color.rgb(1, 1, 1) } },
+                            } },
+                    } },
+            } },
+        },
+    }
+    if mineHud then mineHud.layout = layout; mineHud:update() else mineHud = ui.create(layout) end
+    mineHudHideAt = core.getRealTime() + 1.5
+end
+
+local function showMineToast(message)
+    local v2 = util.vector2
+    local layout = {
+        layer = 'HUD',
+        template = I.MWUI.templates.boxTransparentThick or I.MWUI.templates.boxTransparent,
+        props = { relativePosition = v2(0.5, 0.72), anchor = v2(0.5, 0.5) },
+        content = ui.content {
+            { template = I.MWUI.templates.padding, content = ui.content {
+                { type = ui.TYPE.Text, template = I.MWUI.templates.textNormal,
+                    props = { text = tostring(message), textColor = util.color.rgb(0.92, 0.88, 0.7) } },
+            } },
+        },
+    }
+    if mineToast then mineToast.layout = layout; mineToast:update() else mineToast = ui.create(layout) end
+    mineToastHideAt = core.getRealTime() + 3.0
+end
+
+local function mineHudTick()
+    local now = core.getRealTime()
+    if mineHud and mineHudHideAt and now > mineHudHideAt then destroyMineHud() end
+    if mineToast and mineToastHideAt and now > mineToastHideAt then destroyMineToast() end
+end
+
+-- Display name of the ore an item id yields (e.g. "Iron Ore"), for the target overlay.
+local function oreName(oreId)
+    local ok, rec = pcall(function() return types.Ingredient.records[oreId] end)
+    if ok and rec and rec.name and rec.name ~= '' then return rec.name end
+    return 'ore'
+end
+
+-- The best minable deposit beneath the drill right now: the highest container in reach under the
+-- body centre whose record maps to an ore. Returns object, oreItemId (or nil, nil).
+local function findMinable()
+    if not rig then return nil end
+    local origin = rig.pos
+    local radius2 = (C.MINING.radius or 230) ^ 2
+    local best, bestZ, bestOre
+    for _, obj in ipairs(nearby.containers) do
+        if obj.enabled and obj.count > 0 then
+            local oreId = miningOre(obj.recordId)
+            if oreId then
+                local d = obj.position - origin
+                if d.x * d.x + d.y * d.y <= radius2 and d.z <= 80 and d.z >= -C.MINING.reach then
+                    if not best or d.z > bestZ then best, bestZ, bestOre = obj, d.z, oreId end
+                end
+            end
+        end
+    end
+    return best, bestOre
+end
+
+-- A persistent overlay naming the ore under the drill, shown while piloting with the drill down
+-- (and not already mid-drill). Lets the pilot see there's something to mine and what it is.
+local mineTargetHud, mineTargetOre, mineTargetScan
+local function destroyMineTarget()
+    if mineTargetHud then mineTargetHud:destroy(); mineTargetHud = nil end
+    mineTargetOre = nil
+end
+
+local function showMineTarget(oreId)
+    if mineTargetHud and mineTargetOre == oreId then return end
+    mineTargetOre = oreId
+    local v2 = util.vector2
+    local layout = {
+        layer = 'HUD',
+        template = I.MWUI.templates.boxTransparentThick or I.MWUI.templates.boxTransparent,
+        props = { relativePosition = v2(0.5, 0.44), anchor = v2(0.5, 0.5) },
+        content = ui.content {
+            { template = I.MWUI.templates.padding, content = ui.content {
+                { type = ui.TYPE.Flex, props = { horizontal = false, align = ui.ALIGNMENT.Center },
+                    content = ui.content {
+                        { type = ui.TYPE.Text, template = I.MWUI.templates.textNormal,
+                            props = { text = oreName(oreId) .. ' deposit',
+                                textColor = util.color.rgb(0.85, 0.78, 0.55) } },
+                        { type = ui.TYPE.Text, template = I.MWUI.templates.textNormal,
+                            props = { text = ('Press %s to drill'):format(C.MINING.key or 'Z'),
+                                textColor = util.color.rgb(0.78, 0.78, 0.78) } },
+                    } },
+            } },
+        },
+    }
+    if mineTargetHud then mineTargetHud.layout = layout; mineTargetHud:update() else mineTargetHud = ui.create(layout) end
+end
+
+-- Refreshes the target overlay from a periodic scan; hides it while drilling or off the walker.
+local function mineTargetTick(dt)
+    mineTargetScan = (mineTargetScan or 0) - (dt or 0)
+    if mineTargetScan > 0 then return end
+    mineTargetScan = 0.2
+    if S.mode == 'ride' and S.cargoDetached and not mineHud then
+        local _, oreId = findMinable()
+        if oreId then showMineTarget(oreId) else destroyMineTarget() end
+    elseif mineTargetHud then
+        destroyMineTarget()
+    end
+end
+
+-- Mining skill, mirroring Simply Mining (SM_helpers): use the shared "mining_skill" when Skill
+-- Framework has registered it, otherwise Armorer. Read here on the player so the global drilling
+-- job can scale yield and drilling time, and exp is credited back the same way.
+local MINING_SKILL_ID = 'mining_skill'
+
+local function usesMiningSkill()
+    if not I.SkillFramework then return false end
+    local ok, stat = pcall(function() return I.SkillFramework.getSkillStat(MINING_SKILL_ID) end)
+    return ok and stat ~= nil
+end
+
+local function miningSkillLevel()
+    if usesMiningSkill() then
+        local ok, stat = pcall(function() return I.SkillFramework.getSkillStat(MINING_SKILL_ID) end)
+        if ok and stat and stat.modified then return stat.modified end
+    end
+    local ok, arm = pcall(function() return types.NPC.stats.skills.armorer(self).modified end)
+    return (ok and arm) or 5
+end
+
+local function grantMiningExp(amount, miningSkill)
+    if miningSkill and I.SkillFramework then
+        pcall(function()
+            I.SkillFramework.skillUsed(MINING_SKILL_ID, { skillGain = amount * 3, useType = 1, scale = nil })
+        end)
+    else
+        pcall(function()
+            I.SkillProgression.skillUsed('armorer',
+                { skillGain = amount, useType = I.SkillProgression.SKILL_USE_TYPES.Armorer_Repair, scale = nil })
+        end)
+    end
+end
+
+local function mineBelow()
+    if not rig or S.mode ~= 'ride' then return end
+    if not S.cargoDetached then
+        ui.showMessage('Spidertron: detach the cargo pod to use the drill.')
+        return
+    end
+    if S.jump or S.cargoOrder or math.abs(S.driveSpeed or 0) > 1 or math.abs(S.turnRate or 0) > 0.02 then
+        ui.showMessage('Spidertron: stop before mining.')
+        return
+    end
+    -- Find the ore node under the body centre (scanning nearby.containers is far more reliable
+    -- than a thin raycast: Simply Mining nodes are containers whose collision a ray often slips
+    -- past, and this also tolerates the node being partly buried).
+    local best = findMinable()
+    if best then
+        core.sendGlobalEvent('Spidertron_Mine',
+            { node = best, skill = miningSkillLevel(), usesMiningSkill = usesMiningSkill() })
+        return
+    end
+    showMineToast('Spidertron: no ore deposit beneath the drill.')
+end
+
 local function onKeyPress(key)
     if menu.isOpen() then
         if key.code == input.KEY[C.MENU_KEY] or key.code == input.KEY.Escape then
             menu.setOpen(false)
-        elseif not I.UI.getMode() and not core.isWorldPaused() then
-            menu.handleKey(key.code)
+        else
+            menu.handleKey(key.code) -- keyboard fallback; mouse is the primary interaction now
         end
         return
     end
@@ -2751,6 +2965,8 @@ local function onKeyPress(key)
         elseif key.code == input.KEY[C.CARGO_KEY] then toggleCargo()
         elseif key.code == input.KEY.P then togglePark()
         elseif key.code == input.KEY[C.WEAPON.FIRE_KEY] and rig and not S.cargoOrder then fireAtFacing()
+        elseif key.code == input.KEY[C.MINING.key] then mineBelow()
+        elseif key.code == input.KEY[C.LIGHTS_KEY] then S.lightsOff = not S.lightsOff
         elseif key.code == input.KEY.G then weapons.toggleAuto()
         elseif key.code == input.KEY[C.CAM_STEER_KEY] then toggleCamSteer()
         elseif key.code == input.KEY.O then S.hideControls = not S.hideControls end
@@ -2802,9 +3018,14 @@ return {
     engineHandlers = {
         onUpdate = onUpdate,
         onFrame = function(dt)
-            if S.mode ~= 'ride' or I.UI.getMode() then menu.setOpen(false) end
+            -- Close if we stopped riding, or if the menu's own Interface mode was dropped
+            -- externally (e.g. the player pressed Escape). The menu owns the UI mode while open,
+            -- so we check modeActive() rather than treating any UI mode as a reason to close.
+            if menu.isOpen() and (S.mode ~= 'ride' or not menu.modeActive()) then menu.setOpen(false) end
             menu.render()
             updateControlsHud()
+            mineHudTick()
+            mineTargetTick(dt)
             -- Ask the global script to grant the Spidertron Remote once, then show its command
             -- hints whenever it is first worn (while on foot).
             if not S.remoteRequested then
@@ -2853,10 +3074,11 @@ return {
             return { parts = S.parts, metrics = S.metrics, mode = mode, crouch = S.crouch,
                 cabinLift = S.cabinLift, cabinRaised = S.cabinRaised, cabinSteps = S.cabinSteps,
                 driveProfile = S.driveProfile, cargoDetached = S.cargoDetached, stopped = S.stopped,
-                parkedLadderZ = S.parkedLadderZ, cargoOrder = S.cargoOrder, speedLimit = S.speedLimit, power = power.serialize() }
+                parkedLadderZ = S.parkedLadderZ, cargoOrder = S.cargoOrder, speedLimit = S.speedLimit, lightsOff = S.lightsOff, power = power.serialize() }
         end,
         onLoad = function(saved)
             if not saved then return end
+            S.lightsOff = saved.lightsOff == true
             S.speedLimit = clamp(saved.speedLimit or 1, C.SPEED_LIMIT_MIN, 1)
             power.restore(saved.power) -- restore the battery even if the rig is rebuilt below
             if not saved.parts then return end
@@ -2904,6 +3126,13 @@ return {
         Spidertron_Console = useConsole,
         Spidertron_Upgrade = cycleDriveProfile,
         Spidertron_ClimbCargoLadder = useCargoLadder,
+        Spidertron_MiningProgress = function(d) showMineProgress(d.progress, d.label) end,
+        Spidertron_MineExp = function(d) grantMiningExp(d.amount, d.miningSkill) end,
+        Spidertron_MiningResult = function(message)
+            showMineToast(message)
+            -- Let the bar linger a touch after the final strike, then clear it.
+            if mineHud then mineHudHideAt = core.getRealTime() + 0.6 end
+        end,
         Spidertron_CabinContents = function(ids) S.contentsIds = ids end,
         Spidertron_LegPipesReplaced = function(replaced)
             if not S.parts then return end
